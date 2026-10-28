@@ -273,7 +273,7 @@ This walks a single algorithm migration from a configuration change through opti
 
 1. **Configuration change.** The administrator edits the `PKI` resource (for example, RSA to ECDSA). Changing the configuration is the trigger; there is no separate apply step.
 2. **Immediate reconciliation.** Each PKI-managing operator detects the mismatch and reconciles immediately. For each affected CA it mints a new CA with the same subject, appends the new CA to the union trust bundle (the old CA stays until pruned or expires), and ships a forward cross-signing certificate (old signs new) with the new leaves, so consumers that still trust only the old CA keep validating.
-3. **Trust distribution.** Updated trust bundles propagate. Because of cross-signing, new-CA leaves already validate against still-old trust, so leaves can be reissued without waiting for every consumer to observe the new bundle.
+3. **Trust distribution.** Updated trust bundles propagate. Because of cross-signing, new-CA leaves already validate against still-old trust, so leaves can be reissued without waiting for every consumer to observe the new bundle. On nodes, trust reaches the kubelet through the MCO's rebootless certificate-writer paths (`/etc/kubernetes/kubelet-ca.crt` and the kubeconfig CA data), which restart the kubelet and briefly mark nodes NotReady; this is existing MCO behavior (see the MCO / kubelet special case under [Operator Integration](#operator-integration)).
 4. **Leaf reissue.** Non-conforming server and client certificates are reissued under the new configuration; conforming certificates are left untouched.
 5. **Convergence and readiness.** Each operator's `Progressing` condition clears once its own managed certificates match the new configuration (see [PKI Change Status Reporting](#pki-change-status-reporting)). The cluster as a whole converges when every consumer trusts the new anchors directly and every presenter has rotated to a new-CA leaf; each operator reports what it can observe of this through prune-readiness conditions (phased; see [Pruning superseded CAs](#pruning-superseded-cas)).
 6. **Optional prune.** Once converged and the administrator has prepared off-cluster consumers and break-glass credentials, the out-of-band prune tooling removes the now-orphaned old CA certs from the trust bundles, which also drops any cross-signing certificates that depend on them. This step is forward-only.
@@ -690,7 +690,7 @@ Key operators to update:
 - `cluster-etcd-operator` - etcd peer and client certificates
 - `cluster-kube-controller-manager-operator` - Controller manager client certificates
 - `service-ca-operator` - Service CA and service server certificates (see special note below)
-- `machine-config-operator` - Kubelet certificates
+- `machine-config-operator` - Machine Config Server (MCS) CA and serving certificate, and node trust/certificate distribution (see the MCO / kubelet special case below)
 - `cluster-authentication-operator` - OAuth server certificates
 - `cluster-monitoring-operator` - Thanos GRPC TLS certificates
 - `control-plane-pki-operator` (HyperShift) - Break-glass customer admin and SRE admin CA and client certificates
@@ -727,6 +727,24 @@ OLM consumes the PKI configuration for the certificates it manages. The deeper d
 Certificates issued by layered products through their own certificate-management code are a non-goal (see [Non-Goals](#non-goals)). The PKI configuration resource is not a control surface for layered products; layered-product authors remain responsible for their own certificate issuance and for adopting compatible algorithms. Such certificates fall into the off-cluster or unmanaged set that the administrator is responsible for during migrations and pruning.
 
 The specifics of OLM integration, including whether any per-operator mechanism is added later, are deferred to engagement with the OLM team.
+
+**Special Case: machine-config-operator / kubelet certificates**
+
+The MCO does not issue kubelet certificates. The kubelet generates its own client and server keypairs (`rotateCertificates: true` / `serverTLSBootstrap: true` in the kubelet configuration the MCO templates), the resulting CSRs are approved by cluster-machine-approver, and they are signed by the kube-controller-manager CSR signer (`kube-controller-manager.cluster-signing-ca`). The PKI configuration therefore governs the **signing CA** for kubelet certificates (via `cluster-kube-controller-manager-operator`, which is in the operator list above), but not the kubelet's **key generation**: the algorithm of the kubelet's own keypairs is not configurable today.
+
+Making kubelet key-pair generation follow the PKI configuration requires two prerequisites, both **hard prerequisites** for considering a non-Legacy profile fully converged on nodes:
+
+1. Upstream Kubernetes support for configuring the kubelet's CSR key algorithm (tracked as part of kubernetes/kubernetes#141838), and
+2. An MCO delivery mechanism for the resulting kubelet configuration field. The kubelet's key and certificate material itself needs no distribution: the kubelet writes it under `/var/lib/kubelet/pki` and rotates it on its own. Only the setting must be delivered, through the existing kubelet configuration templates (`/etc/kubernetes/kubelet.conf` in the `01-*-kubelet` MachineConfigs). That path defaults to a node reboot (kubelet configuration is not on the rebootless update allowlist, unlike the CA files the certificate-writer loop ships); Node Disruption Policies may soften it to a kubelet restart. Once delivered, the kubelet adopts the configured key algorithm on its next certificate rotation.
+
+Until both prerequisites ship, kubelet leaf certificates keep their current behavior (ECDSA P-256, as the kubelet generates today), consistent with how the `Legacy` profile preserves them. An operator whose convergence is gated on kubelet leaf keys reflects that in its status reporting rather than silently claiming convergence (see [PKI Change Status Reporting](#pki-change-status-reporting)).
+
+What the MCO does manage, and what this enhancement covers there:
+
+- **MCS CA (`machine-config-server-ca`) and MCS serving certificate (`machine-config-server-tls`)**: issued and rotated by the MCO through library-go `certrotation` on clusters with MAPI/CAPI machines, with the `PKIProfileProvider` interface already wired. These consume the PKI configuration like any other library-go rotation target.
+- **Clusters without MAPI/CAPI** (agent-installer, assisted, ACM-provisioned): the MCS CA and serving certificate are installer-generated and never reissued by the MCO, and the CA trust anchor lives in the pointer Ignition configuration held off-cluster. Migrating these clusters to a new PKI configuration requires manual or tooling-assisted action outside this enhancement's automation (see the open question below).
+- **IRI registry serving certificate (`internal-release-image-tls`)**, used for disconnected installs and signed by the MCS CA: this is currently generated by hand-rolled code rather than library-go `certrotation`, and needs to be brought onto the same PKI profile path (see the open question below).
+- **Node trust distribution**: the MCO's certificate-writer paths deliver CA data to nodes, writing `/etc/kubernetes/kubelet-ca.crt` (the kubelet `clientCAFile`, sourced from `kube-apiserver-to-kubelet-client-ca` merged into `initial-kube-apiserver-server-ca`) and the CA data in `/etc/kubernetes/kubeconfig` (what the kubelet uses to trust the API server, sourced from `openshift-config-managed/kube-apiserver-server-ca` via the MCO's `kubeconfig-data` ConfigMap). Because these flow through the rebootless certificate-writer loop rather than MachineConfig, applying updated trust does not reboot nodes; it restarts the kubelet when a non-localhost signer changes, briefly marking nodes NotReady. This is existing MCO behavior, not newly introduced by this enhancement, but administrators should expect it during CA migrations.
 
 #### PKI Change Status Reporting
 
@@ -1098,6 +1116,8 @@ Instead of a single conformance-scoped `Progressing` signal evaluated against th
   | `hypershift.openshift.io/control-plane-pki.sre-admin-client`      | Client certificate for SRE break-glass credentials      | control-plane-pki-operator |
 
 - **How HyperShift adopts the configurable-PKI model.** CPO today hardcodes RSA 2048 (no ECDSA) and generates control-plane certificates with its own code (`hypershift/support/certs`, not library-go), rather than consuming the cluster PKI configuration. Making hosted control planes configurable (and adopting append-only trust with forward cross-signing) is therefore a separate, substantial effort in the CPO cert stack, not a reuse of the library-go work. Scope and sequencing to be worked out with HyperShift SMEs.
+- **How the IRI registry serving certificate (`internal-release-image-tls`) is migrated to the PKI profile path.** It is generated by hand-rolled code rather than library-go `certrotation`, and is tied to disconnected and agent-based installs. To be worked out with the agent-installer team.
+- **How clusters without MAPI/CAPI machines migrate their MCS trust.** On agent-installer, assisted, and ACM-provisioned clusters the MCS CA and serving certificate are installer-generated and never reissued by the MCO, and the CA trust anchor lives in the pointer Ignition configuration held off-cluster. Migrating these clusters to a new PKI configuration likely requires manual or tooling-assisted action (for example by the provisioning tooling refreshing the pointer configuration). To be worked out with the agent-installer team.
 
 ## Test Plan
 
