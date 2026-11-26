@@ -10,7 +10,7 @@ approvers:
 api-approvers:
   - "@JoelSpeed"
 creation-date: 2026-10-21
-last-updated: 2026-11-12
+last-updated: 2026-11-25
 status: provisional
 tracking-link:
   - https://issues.redhat.com/browse/NE-2930
@@ -67,8 +67,10 @@ custom search-domain request is out of scope here (see Non-Goals).
 
 * As a cluster administrator, I want invalid or conflicting rules to be
   rejected with a clear, actionable error — immediately at submission for
-  structural mistakes, or via a status condition on the next reconcile for
-  checks that need live cluster context — so that a mistake in my
+  anything decidable then, whether from the rule itself or from the
+  cluster's current configuration, or via a status condition on the next
+  reconcile when cluster context changes after a rule was accepted — so
+  that a mistake in my
   configuration cannot degrade or break CoreDNS for the whole cluster.
 
 * As an SRE, I want queries that don't match any configured rule to follow
@@ -88,7 +90,9 @@ custom search-domain request is out of scope here (see Non-Goals).
   resolved or silently answered incorrectly.
 * Validate rules at submission (schema/admission and the validating
   webhook), so an invalid or conflicting rule is rejected before it is ever
-  persisted, and again before the generated Corefile is applied, so an
+  persisted (apart from the brief interval described in
+  [Version Skew Strategy](#version-skew-strategy)), and again before the
+  generated Corefile is applied, so an
   invalid rule cannot make CoreDNS unusable. Reconciliation independently
   repeats this validation and additionally handles cases submission cannot:
   cluster context that changes after a rule was accepted, and pre-apply
@@ -151,34 +155,48 @@ see [Admission Webhook Lifecycle and Failure Handling](#admission-webhook-lifecy
 1. The administrator adds one entry to `spec.responseRules` on `DNS/default`
    naming a rule, a query name (exact or single-label wildcard), a TTL, and
    exactly one action (`a`, `cname`, or `nxdomain`).
-2. On submission, schema/admission validation checks each rule's shape
-   (name pattern, exactly-one-action, address/target format, TTL bounds, an
-   exact `cname` rule's literal self-reference) and cross-rule checks
-   decidable from `spec.responseRules` and `spec.servers` together
-   (duplicate/conflicting rule detection, overlap with a configured
-   `forwardPlugin` zone,
-   and overlap with the cluster's fixed `cluster.local` domain or a reverse
-   zone) — see [Implementation Details](#implementation-detailsnotesconstraints)
+2. On submission, schema validation checks each rule's shape: name
+   pattern, exactly-one-action, address/target format, at most 8
+   addresses per `a` rule, TTL bounds, and an exact `cname` rule's
+   literal self-reference. It also enforces the checks decidable from
+   `spec.responseRules` alone against fixed names: duplicate selectors, a
+   rule name falling under the cluster's fixed `cluster.local` domain or a
+   reverse zone, and a `cname` target falling under `cluster.local`. An
+   `nxdomain` rule for an ancestor of those zones needs no rule of its
+   own — the only ancestors are `local` and `arpa`, and an exact query
+   name must already carry at least two labels — see
+   [Implementation Details](#implementation-detailsnotesconstraints)
    for the full breakdown.
 
-   An operator-managed validating admission webhook then checks the
-   submitted rules against the cluster's own protected API/ingress domain
-   as actually configured on the cluster — not an administrator's custom
-   application domain, which is the motivating use case this enhancement
-   exists to support — and performs precedence-aware `cname` self-reference
-   and cycle detection across the complete submitted rule set. Both checks
-   need something static schema/CEL validation cannot provide: the first
-   needs state beyond the submitted object (a separate cluster resource);
-   the second needs only `spec.responseRules` itself, but requires
-   following the chain of rules that actually win precedence at each step,
-   a computation CEL cannot express (see
+   An operator-managed validating admission webhook then runs the checks
+   the schema cannot express: overlap with a configured `forwardPlugin`
+   zone, including an `nxdomain` rule for an ancestor of one; an
+   `nxdomain` rule above a name another rule answers positively; the
+   cluster's own protected API/ingress
+   domain as actually configured on the cluster — not an administrator's
+   custom application domain, which is the motivating use case this
+   enhancement exists to support — including an `nxdomain` rule for an
+   ancestor of that domain or hostname; and precedence-aware `cname`
+   self-reference and cycle detection across the complete submitted rule
+   set. Each needs something static schema/CEL validation cannot provide:
+   state beyond the submitted object (a separate cluster resource) for the
+   protected-domain checks; a traversal following the rules that actually
+   win precedence at each step for cycle detection; a canonical
+   whole-label ancestry comparison across every pair of rules for
+   `nxdomain` ancestry; and, for the
+   forwarding-overlap checks, a cross-product over `spec.servers` and
+   `spec.servers[].zones`, whose unbounded lists put a representative CEL
+   expression more than 100x over the schema's cost budget (see
    [Implementation Details](#implementation-detailsnotesconstraints)). A
    rejected update is not persisted; the admission error identifies the
    offending rule and the conflicting domain or rule.
-3. The DNS Operator independently repeats the webhook's semantic
-   validation (protected-domain and self-reference/cycle checks) before
-   rendering, using the same matching, precedence, conflict, and
-   cycle-detection logic as the webhook rather than trusting that
+3. The DNS Operator independently repeats every check the webhook runs —
+   the object-local ones (duplicate selectors, `forwardPlugin`-zone and
+   `cluster.local`/reverse-zone overlap, `nxdomain` ancestry), including
+   the ones the schema already enforces, as well as
+   the protected-domain and self-reference/cycle checks — before
+   rendering, using the same canonicalization, matching, precedence,
+   conflict, and cycle-detection logic as the webhook rather than trusting that
    admission already caught everything. It also reacts on its own to
    relevant API/ingress configuration changes: a rule accepted at
    submission can become invalid later if the cluster's protected-domain
@@ -223,21 +241,50 @@ see [Admission Webhook Lifecycle and Failure Handling](#admission-webhook-lifecy
    against representative names (boundary label lengths, the longest
    allowed name) and checks that the resulting A records, CNAME target, and
    SOA parse as valid records. Runtime cost is bounded: each `a` rule
-   accepts at most 8 addresses, so an answer fits a 512-byte UDP response
-   even for a maximum-length name; templates contain no loops or lookups;
-   and the only recursive path, the CNAME chase, is bounded by the cycle
-   checks below. The availability guarantee is limited to what these checks
-   establish.
+   accepts at most 8 addresses; templates contain no loops or lookups; and
+   the only recursive path, the CNAME chase, is bounded by the cycle
+   checks and the `cluster.local` target restriction below. The
+   availability guarantee is limited to what these checks establish.
+
+   A rendered answer is not guaranteed to fit a 512-byte UDP response
+   without EDNS0. DNS name compression lets a repeated owner name collapse
+   to a 2-byte pointer, but the match is byte-exact, and every name here is
+   canonicalized to lowercase before rendering (see below), so an answer's
+   owner name only compresses against the question when the query itself
+   was sent in lowercase. A query sent in any other case cannot compress
+   against the question, and for a maximum-length name even a single
+   uncompressed record already exceeds 512 bytes, independent of how many
+   addresses the rule carries. CoreDNS handles this the same way it
+   handles any oversized UDP answer: it sets `TC=1` with no answers, and a
+   compliant client retries the identical query over TCP, which
+   `dns-default` already serves. This requires no operator or validation
+   change — it is existing CoreDNS and client behavior — but is exercised
+   explicitly by a wire test (see Test Plan).
 5. If validation returns an error, the operator does not write the
    candidate: it keeps serving the currently-applied ConfigMap unchanged and
    sets a status condition on `DNS/default` naming the invalid rule(s) and
    the validation error. Exception: a rule that now conflicts with a
-   protected API or ingress name is a safety failure. The operator excludes
-   that rule and applies the remaining configuration immediately, even when
-   a prior ConfigMap exists, because keeping it would keep serving the
-   prohibited override; other valid changes, such as forwarding updates,
-   are applied in the same pass, and the excluded rule is named in the
-   status condition. If there is no currently-applied ConfigMap to fall
+   protected API or ingress name is a safety failure. The operator
+   excludes that rule immediately, even when a prior ConfigMap exists,
+   because keeping it would keep serving the prohibited override, and the
+   excluded rule is named in the status condition.
+
+   That write is removal-only: the currently-applied Corefile with the
+   offending rule's stanzas dropped, not a regeneration that also folds in
+   other pending changes. Bundling would couple the safety fix to changes
+   the operator never validated — step 4 scopes validation to the
+   `spec.responseRules` stanzas alone — and a candidate CoreDNS cannot
+   load leaves the `reload` plugin serving the previous Corefile, the one
+   that still contains the override. Removing stanzas from a Corefile
+   CoreDNS has already loaded cannot introduce a parse or setup failure,
+   so the removal-only write is the one write guaranteed to be loadable.
+   Other pending changes, such as forwarding updates, are applied on a
+   subsequent pass, once the override is gone. The override stops being
+   served once the operand reloads; the removal-only property is what
+   guarantees that happens, since a candidate that always loads cannot
+   leave the previous Corefile in place.
+
+   If there is no currently-applied ConfigMap to fall
    back to — initial creation, or the ConfigMap was deleted/recreated while
    `spec.responseRules` holds a rule that reconcile-time validation (step
    3) would now reject because cluster context changed since it was
@@ -284,9 +331,10 @@ resource:
 ```go
 // responseRules is an optional list of rules that configure CoreDNS to
 // return custom A, CNAME, or NXDOMAIN responses for specific DNS names.
-// Rules are evaluated independently; an exact-name rule always takes
-// precedence over a wildcard rule for the same query. A wildcard replaces
-// exactly one leading label, so distinct wildcard patterns never overlap.
+// Rules are evaluated independently at query time; an exact-name rule
+// always takes precedence over a wildcard rule for the same query. A
+// wildcard replaces exactly one leading label, so distinct wildcard
+// patterns never overlap.
 // Queries that do not match any rule
 // continue through normal CoreDNS resolution.
 //
@@ -391,7 +439,31 @@ small change in the HyperShift repository. Until both changes land, when
 `Infrastructure.status.controlPlaneTopology` is `External` the operator
 does not create the webhook or serve any `spec.responseRules`, and sets a
 status condition stating that response rules are not yet supported on
-this topology, so rules are never served without admission validation.
+this topology, so rules are never served without validation, because on
+this topology they are never served at all.
+
+That leaves `spec.responseRules` exposed and writable on such a cluster
+with no webhook registered against it, and this is worth stating plainly:
+writes are accepted and persisted with only the CRD schema's own
+validation — the webhook's checks, meaning forwarding overlap,
+`nxdomain` ancestry over sibling rules, the protected-domain checks and
+cycle detection, do not run at all. The rules are inert — the operator
+never renders them — so
+there is no safety consequence; the cost is that an administrator can
+apply a rule, receive no error, and have nothing happen. The
+unsupported-topology status condition is the only signal that this is
+what occurred, which makes it the thing to look at first when rules
+appear configured but have no effect. Closing this gap by not enabling
+the `DNSTemplatePlugin` gate on `External` topology is not available,
+since OpenShift feature gates are not conditioned on topology.
+
+Rules stored during this period are not discarded, so they become live
+input the moment HCP support lands: the first reconcile after the
+operator starts serving them applies the full reconcile-time validation
+to rules that were never checked at submission, and any that fail are
+excluded and named in the status condition. Administrators upgrading
+into HCP support should expect rules accepted during the unsupported
+period to be validated for the first time at that point.
 
 #### Standalone Clusters
 
@@ -542,11 +614,26 @@ default server block:
   there, not a cycle. Literal self-reference, cross-rule cycles, and an
   unintercepted wildcard self-match are rejected before persistence by
   admission validation (not merely document the risk), since this is a
-  whole-server availability failure, not a contained one. Cycle detection
-  follows the rule that actually wins precedence at each step; a
-  terminating higher-precedence exact-name override, as above, remains
-  valid. The operator repeats these checks defensively during
-  reconciliation.
+  whole-server availability failure, not a contained one. The operator
+  repeats these checks defensively during reconciliation.
+
+  Cycle detection follows only response rules, but the CNAME chase can
+  also re-enter the `kubernetes` plugin. In the target CoreDNS build, the
+  `template` plugin always chases a CNAME answer to an A or AAAA query
+  through `upstream.Lookup`, which sends the target back through the
+  server's plugin chain with no depth limit, and the `kubernetes` plugin
+  chases an `ExternalName` Service's target the same way. Given a rule
+  `alias.customer.test` → CNAME `frontend.tenant.svc.cluster.local`, where
+  that Service is an `ExternalName` pointing to `alias.customer.test`, the
+  lookup loops with the same server-wide failure as a rule cycle. The
+  Service can be created or changed after the rule is admitted, so no
+  check over `spec.responseRules` can detect it. `cname` targets under
+  `cluster.local` are therefore rejected at submission: `ExternalName`
+  Services exist only under `cluster.local`, and no other plugin in the
+  default server block re-enters the chase, so this closes the path.
+  Aliasing a name to an in-cluster Service is out of scope for Dev Preview;
+  supporting it requires a per-query hop limit carried across plugin
+  re-entry in CoreDNS (see [Open Questions](#open-questions-optional)).
 * `nxdomain` → `template ANY ANY <zone> { match <exact-name-regex> ; rcode NXDOMAIN ; authority "<zone> <ttl> IN SOA ns.invalid. admin.invalid. 1 60 60 60 <ttl>" ; fallthrough }`
 
 **Negative-caching duration for `nxdomain` is the rule's own `ttlSeconds`,
@@ -582,6 +669,38 @@ descendants (for example `child.blocked.example.com`) as nonexistent after
 caching the answer. This enhancement does not guarantee descendants keep
 resolving; administrators who need that should not use `nxdomain` for the
 parent name. A response action that preserves descendants is out of scope.
+The one case it does prevent is a rule set contradicting itself: an
+`nxdomain` rule above a name another rule answers positively is rejected
+(see below), since that combination configures an answer the same
+configuration can suppress.
+
+For the same reason, an `nxdomain` rule whose name is a proper ancestor of
+a protected name is rejected: an ancestor of `cluster.local` (`local`), of
+a reverse zone (`arpa`), of a configured `forwardPlugin` zone, of the
+cluster's ingress domain, or of an API endpoint hostname (for example
+`example.com` when the ingress domain is `apps.example.com`).
+
+An `nxdomain` rule is likewise rejected when it sits above a name another
+rule in the same `spec.responseRules` list answers positively, since a
+resolver that caches the NXDOMAIN can suppress the very answer that other
+rule configures. For an exact `a` or `cname` rule, the `nxdomain` name
+must not be a proper ancestor of it. For a wildcard rule `*.X`, the
+covered names are children of `X`, so the comparison is ancestor-or-equal:
+an `nxdomain` rule at `blocked.example.test` is rejected alongside a
+wildcard rule for `*.blocked.example.test`, not only alongside one for
+`child.blocked.example.test`. Only this direction is restricted — a
+positive rule above an `nxdomain` rule is allowed, because a positive
+answer at a parent does not imply its children are nonexistent — and two
+rules with the same name are already rejected as duplicate selectors.
+Ancestry is
+decided by comparing whole labels of the canonical form defined below, not
+string suffixes, so `example.com` is not an ancestor of
+`badexample.com`. The webhook checks all of these at submission — the
+fixed names, `forwardPlugin` zones and sibling rules from the submitted
+object, the ingress domain and API hostnames from cluster state — and the
+operator checks them again at reconcile time; a
+rule that becomes an ancestor after a cluster configuration change is
+excluded immediately, like any other protected-name conflict.
 
 **Stanza order determines precedence, and the operator must enforce it.**
 When two `template` stanzas in the same zone both match a query, CoreDNS
@@ -613,30 +732,79 @@ Validation is layered across schema/static admission, the validating
 webhook, and operator reconciliation. Generated template-stanza validation
 is an additional pre-apply check described in Workflow step 4.
 
-* **Schema/CRD (submission time), per rule:** name pattern (exact or
+The boundary between the two submission-time layers follows one principle:
+a check stays in the CRD schema when it is decidable from
+`spec.responseRules` against fixed names within the schema's cost budget,
+and runs in the shared Go validator that the webhook and reconciliation
+both call when it needs state outside that list, a traversal CEL cannot
+express, or more cost than the budget allows. `spec.responseRules` is
+bounded at 100 entries and its name fields are stored canonically —
+`format.dns1123Subdomain()` already rejects uppercase and a trailing dot —
+so a CEL check over those names compares the same strings reconciliation
+will, and equality-based checks over the list stay affordable.
+
+Three things fall outside that. The protected-domain checks need a
+separate cluster resource. Precedence-aware cycle detection is a graph
+traversal over the rules that actually win at each step. And the
+forwarding-overlap checks are a cross-product over `spec.servers` and
+`spec.servers[].zones`: neither carries a `MaxItems` bound in
+`operator.openshift.io/v1`, so the API server's static cost estimator
+assumes worst-case cardinality for both, and a representative
+forwarding-overlap rule was measured at more than 100x the schema's cost
+budget. Bounding those lists is not available either — they are existing
+GA fields. `spec.servers[].zones` is also not canonicalized the way
+`spec.responseRules` names are, so comparing against it requires the Go
+canonicalization regardless. `nxdomain` ancestry over sibling rules joins
+them: whole-label ancestry is a string computation applied to every pair
+in a 100-entry list, well past what the budget affords for anything
+beyond equality.
+
+* **Schema/CRD (submission time):** per rule — name pattern (exact or
   single-label wildcard), exactly-one-of `a`/`cname`/`nxdomain`,
   `nxdomain` rejected when the name is a wildcard, address/target format,
-  at most 8 addresses per `a` rule, TTL bounds, and an exact-name `cname` rule's target rejected when it
-  equals the rule's own query name — an exact rule's precedence never
-  depends on any other rule, so this one case of self-reference is a fixed,
-  unconditional error decidable from the rule alone.
-* **Schema/CRD (submission time), cross-rule:** everything else decidable
-  from `spec.responseRules` and `spec.servers` alone, since both are
-  fields on the one `DNS/default` object being submitted and need no
-  cluster context beyond the object itself: rejection of two rules with the
-  same normalized selector, regardless of action or value; and rejection
-  of a rule whose name overlaps a configured `forwardPlugin` zone
-  (`spec.servers[].zones` — CoreDNS routes each query to the server block
-  with the longest matching zone, so such a rule would never reach the
-  default block's `template` stanzas and would silently have no effect),
-  or falls under the cluster's fixed `cluster.local` domain or a reverse
-  zone (`in-addr.arpa.`/`ip6.arpa.`) — unlike the cluster's actual
-  ingress/API domain below, these are fixed values, not cluster-specific
-  configuration, so they need no external state either.
-* **Validating webhook (submission time):** reject conflicts with the
+  at most 8 addresses per `a` rule, and TTL bounds. Across the list and
+  against fixed names — two rules with the same selector; a rule name
+  that falls under the cluster's fixed `cluster.local` domain or a
+  reverse zone (`in-addr.arpa.`/`ip6.arpa.`); and a `cname` target that
+  falls under `cluster.local`, for the reason in the `ExternalName`
+  discussion above. An `nxdomain` rule whose name is an ancestor of
+  those zones is covered without a rule of its own: the only such
+  ancestors are the single-label names `local` and `arpa`, which the
+  name pattern already rejects. These compare stored names, which
+  `format.dns1123Subdomain()` has already forced to the canonical form,
+  so CEL and the Go validator are comparing identical strings. Also, as a
+  fast-fail
+  convenience, an exact-name `cname` rule whose target literally equals
+  its own query name: an exact rule's precedence never depends on any
+  other rule, so this one case of self-reference is decidable from the
+  rule alone and gives a clearer submission-time error than a generic
+  cycle rejection. It is not the authoritative check — a self-reference is
+  a one-node cycle, so the canonicalized cycle detection in the shared Go
+  validator below catches it regardless, including the spellings a literal
+  CEL comparison would miss.
+* **Shared Go validator, run by the validating webhook at submission time
+  and again by reconciliation:** every check the schema cannot express,
+  plus a re-run of every check it can. Decidable from the submitted object
+  alone (`spec.responseRules` and `spec.servers`): a rule whose name
+  overlaps a configured `forwardPlugin` zone (`spec.servers[].zones` —
+  CoreDNS routes each query to the server block with the longest matching
+  zone, so such a rule would never reach the default block's `template`
+  stanzas and would silently have no effect), and an
+  `nxdomain` rule whose name is an ancestor of a configured
+  `forwardPlugin` zone or of a
+  name another rule in the same list answers positively — a proper
+  ancestor of an exact `a`/`cname` rule's name, or an ancestor-or-equal
+  of the domain a wildcard rule covers, since a cached NXDOMAIN at the
+  parent can suppress the answer that rule configures. Because
+  `responseRules` and `servers` are both fields on the one `DNS/default`
+  object, every edit to either one is a matching write, so these conflicts
+  are caught from both directions: a rule added under an existing
+  forwarding zone, and a forwarding zone added above an existing rule.
+  Requiring cluster state on other objects: conflicts with the
   cluster's own protected ingress domain and API endpoint hostnames as
-  actually configured on the cluster — state on separate objects, not
-  visible to schema/CEL validation on `DNS/default` alone — and reject
+  actually configured on the cluster — state not
+  visible to schema/CEL validation on `DNS/default` alone — including an
+  `nxdomain` rule for an ancestor of that domain or hostname, and
   `cname` cycles using the effective exact-name/wildcard precedence: a
   rule that forms a cycle with one or more other `cname` rules, or a
   wildcard rule whose target falls within its own pattern and is not
@@ -654,8 +822,8 @@ is an additional pre-apply check described in Workflow step 4.
   already-admitted rules, and defines explicit handling for either field
   being absent (not every topology populates both) or holding a bare IP
   address rather than a hostname (the field is a URI, and a URI's
-  authority component may be an IP literal). Unlike the ingress-domain and
-  API-hostname checks, cycle detection needs no state beyond
+  authority component may be an IP literal). Like the object-local checks
+  above, cycle detection needs no state beyond
   `spec.responseRules` itself, but it requires following the chain of
   rules that actually win precedence at each step, a computation
   schema/CEL validation cannot express — the webhook is what makes running
@@ -669,14 +837,17 @@ is an additional pre-apply check described in Workflow step 4.
   full Corefile; see
   [Admission Webhook Lifecycle and Failure Handling](#admission-webhook-lifecycle-and-failure-handling)
   for its deployment, failure-mode, and fail-closed behavior.
-* **Operator (reconcile time):** repeats the webhook's semantic checks
-  (protected-domain and self-reference/cycle detection, sharing the same
-  matching, precedence, conflict, and cycle-detection logic as the
-  webhook) before applying generated configuration, and whenever relevant
-  cluster configuration changes — admission success does not replace
-  reconciliation validation, since a rule accepted at submission can become
+* **Operator (reconcile time):** runs the same shared Go validator as the
+  webhook — every check in the bullet above, on the same canonicalization,
+  matching, precedence, conflict, and cycle-detection logic — before
+  applying generated configuration, and whenever relevant
+  cluster configuration changes. Admission success does not replace
+  reconciliation validation: a rule accepted at submission can become
   invalid later if the cluster's protected-domain configuration changes
-  afterward. Rejected stored rules are reported through status and handled
+  afterward, and a rule can be stored in the first place during any
+  interval in which the webhook is not yet enforcing (see
+  [Version Skew Strategy](#version-skew-strategy)). Rejected stored rules
+  are reported through status and handled
   using the retention/fallback behavior in Workflow step 5. The pre-apply
   validation of the generated `spec.responseRules` `template` stanzas
   themselves is described in step 4 of the Workflow Description above.
@@ -692,7 +863,10 @@ answer never depends on render order; multiple addresses belong in one
 `a` rule. An exact-name rule and a wildcard rule that both match a name
 are not a conflict: every action covers every query type at its names
 and exact-name stanzas are rendered first, so the exact rule answers its
-own name and the wildcard rule answers every other name it matches.
+own name and the wildcard rule answers every other name it matches. The
+one combination that is rejected is an `nxdomain` rule above a name
+another rule answers positively, since a cached NXDOMAIN at the parent
+can suppress that rule's answer; see the ancestry discussion above.
 
 ### Admission Webhook Lifecycle and Failure Handling
 
@@ -703,12 +877,14 @@ NetworkPolicy, and ServiceMonitor ship as payload manifests. When the
 annotated for a service-ca serving certificate, a ConfigMap annotated for
 CA-bundle injection, and the webhook Deployment (the operator's own image,
 taken from an environment variable, with `--response-webhook-only`, one
-replica). It waits until the
-certificate and CA bundle are populated and the Deployment has an available
-replica, and only then registers the webhook (`failurePolicy: Fail`, 5s
-timeout, `sideEffects: None`, matching CREATE and UPDATE of `DNS/default`
-with non-empty `spec.responseRules`), so the fail-closed registration never
-exists before its endpoint. With one replica, a restart of the webhook pod
+replica). It registers the webhook (`failurePolicy: Fail`, 5s timeout,
+`sideEffects: None`, matching CREATE and UPDATE of `DNS/default` with
+non-empty `spec.responseRules`, annotated for CA-bundle injection) at the
+same time, without waiting for the certificate, CA bundle, or an available
+replica. Once the API server has observed that registration, calls to the
+webhook fail until those are ready and matching writes are rejected, so
+rules are not accepted before the webhook can validate them; the interval
+before that observation is covered below. With one replica, a restart of the webhook pod
 rejects matching writes until it is available again; the replica count is
 to be decided before GA.
 
@@ -740,14 +916,40 @@ distinguishable to the administrator. While validation is unavailable,
 otherwise-valid matching updates may also be rejected; this is the
 availability tradeoff of the submission-time guarantee.
 
-The webhook endpoint and certificate trust are established before its
-fail-closed registration is activated. Its Deployment, Service, and
-certificate resources are outside its own admission scope, so their
-recovery is not blocked by this webhook. Operator/webhook upgrade
-sequencing must preserve validation availability and compatibility for
-supported API versions. Relevant configuration changes after admission
+The fail-closed registration exists before the webhook endpoint and
+certificate trust are ready. Registering this early is safe because the
+webhook's scope is narrow: its Deployment, Service, and certificate
+resources are outside its own admission scope, so it cannot block its own
+startup or their recovery, and status updates and removal of all
+`responseRules` are excluded by the API server without calling it.
+Operator/webhook upgrade sequencing must preserve validation availability
+and compatibility for supported API versions. Relevant configuration changes after admission
 are handled by operator reconciliation, not assumed to have been
 prevented by admission.
+
+The only interval this does not cover runs from the CVO applying a CRD
+that exposes `spec.responseRules` until the API server has observed the
+`ValidatingWebhookConfiguration`, typically seconds. Registering early
+narrows this window but does not close it: creating the registration
+object is not the same as the API server enforcing it, since the API
+server picks the object up through its own watch cache. Until it has,
+matching writes are admitted without the webhook being called at all —
+`failurePolicy: Fail` does not apply to a webhook the API server does not
+yet know about. The window therefore ends when the API server has
+observed the registration, not when the operator has created it, and no
+mechanism available here closes it entirely.
+
+A rule written in that interval is never served unless it passes the
+operator's full reconcile-time validation — every check the webhook runs,
+not only the protected-name and cycle checks — which runs before
+rendering (Workflow step 3), and is reported through the `DNS/default`
+status condition if it fails them. This is the only guarantee covering
+the window. The CRD schema's own checks (see
+[Implementation Details](#implementation-detailsnotesconstraints)) still
+apply inside it, since the API server enforces them whether or not the
+webhook is registered; what the window exposes is specifically the
+webhook-only checks — forwarding overlap, `nxdomain` ancestry over
+sibling rules, the protected-domain checks, and cycle detection.
 
 ### Risks and Mitigations
 
@@ -782,7 +984,10 @@ prevented by admission.
   self-match are rejected before persistence by admission validation.
   Cycle detection follows the rule that actually wins precedence at each
   step; a terminating higher-precedence exact-name override remains valid.
-  The operator repeats these checks defensively during reconciliation.
+  The operator repeats these checks defensively during reconciliation. The
+  same loop can form through an `ExternalName` Service that points back to
+  a rule's name, which can change after admission; `cname` targets under
+  `cluster.local` are rejected for this reason (see Open Question 2).
 * **Real records hidden by a rule.** A rule answers every query type for
   the names it matches, so records of other types published upstream for
   those names (for example MX, TXT, or SRV) are not served while the rule
@@ -892,7 +1097,10 @@ all, even while the webhook itself is unavailable.
   parameter resource, which still cannot perform the precedence-aware
   `cname` cycle detection (a graph-traversal computation over the whole
   `spec.responseRules` list) that the same admission layer also needs to
-  perform, so that check would still require a webhook regardless; running
+  perform, so that check would still require a webhook regardless; a
+  `ValidatingAdmissionPolicy` is CEL as well, so it would hit the same
+  cost-budget limit on the forwarding-overlap checks described above;
+  running
   both checks together in one operator-managed webhook, sharing the same
   Go validation logic as reconciliation, was simpler than splitting them
   across two different admission mechanisms.
@@ -903,16 +1111,34 @@ all, even while the webhook itself is unavailable.
 
 1. HCP support depends on a small HyperShift change that passes the webhook
    image to the DNS Operator (see Topology Considerations).
+2. Aliasing a name to an in-cluster Service (`cname` targets under
+   `cluster.local`) is rejected for Dev Preview because an `ExternalName`
+   Service can create a CNAME loop after admission. Supporting it requires
+   a per-query hop limit carried across plugin re-entry in CoreDNS,
+   returning SERVFAIL for the looping query only. This is a change to
+   openshift/coredns (or upstream) and is to be decided before GA.
 
 ## Test Plan
 
 **Note:** *Section not required until targeted at a release.*
 
 * Unit/pre-merge tests (NE-1728) for schema validation (malformed names,
-  invalid addresses/targets, wildcard NXDOMAIN rejection, conflicting rules,
-  a rule overlapping a configured `forwardPlugin` zone, and a rule falling
-  under `cluster.local` or a reverse zone — all rejected by the API server
-  at submission, not merely reported later) and for Corefile rendering per
+  invalid addresses/targets, wildcard NXDOMAIN rejection, out-of-range
+  TTLs, more than 8 addresses per `a` rule, duplicate selectors, a rule
+  name under `cluster.local` or a reverse zone, a `cname` target under
+  `cluster.local`, and a single-label name such as `local` or `arpa`
+  (the ancestors an `nxdomain` rule would need) — all rejected by the API
+  server at submission, not merely reported later); for the shared Go
+  validator exercised directly as a unit (a rule overlapping a configured
+  `forwardPlugin` zone, an `nxdomain` rule for an ancestor of such a
+  zone, and
+  an `nxdomain` rule above a name another rule answers positively — both
+  an exact `a`/`cname` rule for a descendant and a wildcard rule whose
+  covered domain the `nxdomain` name equals, with the reverse direction
+  confirmed still accepted), with
+  the same cases driven through the API in the admission tests below so
+  that each is confirmed rejected at submission and not merely reported
+  later; and for Corefile rendering per
   rule type, including: an exact rule's
   `template` stanza is always rendered before an overlapping wildcard
   rule's stanza regardless of the order the rules appear in
@@ -985,6 +1211,13 @@ all, even while the webhook itself is unavailable.
   against a ruled name, confirming the A answer is not withheld; and
   `blocked.example.com` then `child.blocked.example.com` for an `nxdomain`
   rule, recording whether the child is treated as nonexistent. Also
+  includes a wire test, without EDNS0, for a maximum-length name answered
+  by an `a` rule with 8 addresses: a lowercase query returns the full
+  address list within 512 bytes, while a mixed/upper-case query instead
+  receives `TC=1` with zero answers, because the lowercase-canonicalized
+  owner name cannot compress against the differently-cased question;
+  retrying the identical query over TCP confirms the complete, correct
+  answer is returned. Also
   includes a coexistence
   test with `spec.template` (NE-2118) configured alongside
   `spec.responseRules`, confirming `spec.responseRules` answers take
@@ -998,9 +1231,18 @@ all, even while the webhook itself is unavailable.
   `spec.responseRules` holds a rule that reconcile-time validation would
   now reject (confirming the operator keeps serving its last-known-good
   Corefile rather than looping or crashing); a protected API or ingress
-  name changed to cover an accepted rule, confirming by querying CoreDNS
-  that the override is no longer served and that a forwarding change made
-  at the same time is applied; `dns-default` ConfigMap
+  name changed to cover an accepted rule, confirming by querying the
+  serving CoreDNS pods — not by inspecting the `dns-default` ConfigMap —
+  that the override is no longer served, and that a forwarding change
+  made at the same time is applied on a subsequent pass; the same case
+  with a simultaneous unrelated change that renders a Corefile CoreDNS
+  cannot load, confirming the override still stops being served and that
+  the unloadable change is reported separately rather than blocking the
+  removal; an ingress domain changed to fall under an
+  accepted `nxdomain` rule, confirming the rule is excluded and that a
+  name under the ingress domain still resolves through a caching resolver,
+  while an `nxdomain` rule for an unrelated exact name still returns
+  NXDOMAIN; `dns-default` ConfigMap
   recreation under the same condition, confirming the operator excludes
   only the attributable rule, revalidates the reduced set (reconcile-time
   checks plus a fresh in-process validation pass), and applies it; and the
@@ -1025,8 +1267,19 @@ all, even while the webhook itself is unavailable.
   than panicking or silently skipping the check; non-conflicting
   administrator application domains remain accepted; `cname` cycles are
   rejected before persistence, and terminating exact-name overrides remain
-  accepted; forwarding configuration changes are checked against retained
-  `responseRules`; missing/unreadable required cluster configuration,
+  accepted; each webhook-only check — a rule overlapping a configured
+  `forwardPlugin` zone, an `nxdomain` rule for an ancestor of such a
+  zone, and an `nxdomain` rule above a name another rule answers
+  positively — is rejected by the API before persistence rather than
+  downgraded to a reconcile-time status condition, and the
+  schema-enforced checks (a duplicate normalized selector, a rule name
+  under `cluster.local` or a reverse zone, a `cname` target under
+  `cluster.local`, and a single-label name such as `local`) are
+  confirmed rejected at submission by the API server on its own; forwarding
+  configuration changes are checked against retained
+  `responseRules`, from both directions (a rule added under an existing
+  zone, and a zone added above an existing rule);
+  missing/unreadable required cluster configuration,
   webhook timeout, endpoint outage, and certificate/trust failures reject
   matching requests with validation-unavailable errors rather than
   accepting unchecked rules; status updates and removal of all
@@ -1046,16 +1299,33 @@ all, even while the webhook itself is unavailable.
 * Transition-window tests exercise matching `DNS/default` writes during
   initial enablement, upgrade, and any supported removal/downgrade path,
   not only before/after snapshots:
-  * The API must never persist new or updated non-empty `responseRules`
-    without the required admission validation being effective.
-  * Before enabling acceptance of the field, demonstrate that an actual
-    protected-domain conflict is rejected; do not rely only on checking
-    that the `ValidatingWebhookConfiguration` object exists.
+  * With certificate or Deployment readiness delayed, the webhook is
+    already registered, and a write with non-empty `responseRules`,
+    including a protected-domain conflict, is rejected and nothing is
+    stored; status updates and removing all rules still succeed.
+  * A protected-domain conflict, a `cname` cycle, and at least one
+    webhook-only check (a `forwardPlugin`-zone overlap or an `nxdomain`
+    rule above a positive rule)
+    written before the operator's first reconcile after enablement are
+    not served, confirmed by querying CoreDNS, and the `DNS/default`
+    status condition names each one. These checks matter here
+    specifically because the API server does not enforce them on its
+    own, so this window is the one place their absence is
+    observable.
+  * A write issued immediately after the operator creates the
+    `ValidatingWebhookConfiguration`, before the API server has observed
+    it, is admitted without the webhook being called — the test asserts
+    what actually happens in that window rather than assuming
+    registration is instantaneous, and confirms reconcile-time
+    validation catches the rule afterwards.
+  * Once the webhook is ready, demonstrate that an actual
+    protected-domain conflict is rejected at admission; do not rely only
+    on checking that the `ValidatingWebhookConfiguration` object exists.
   * With registration active but the serving endpoint unavailable,
     matching requests fail closed rather than bypassing validation.
-  * During removal, admission protection remains effective for as long
-    as non-empty `responseRules` can still be accepted. Registration is
-    removed only after those writes can no longer be accepted unchecked.
+  * During removal, the webhook stays registered for as long as the API
+    accepts non-empty `responseRules`, and is removed only after the
+    schema no longer accepts the field.
   * Confirm registration removal before its serving resources disappear.
   * Status updates and removal of all `responseRules` remain possible
     throughout the transition under the documented matching exclusions.
@@ -1098,6 +1368,11 @@ tracked against that document rather than reconciled here.
   rules, and on the validating webhook's availability/latency SLIs under
   real cluster conditions.
 - User-facing documentation in openshift-docs.
+- Decision on the CoreDNS CNAME hop limit (Open Question 2): either
+  implemented and verified, with the `cluster.local` target restriction
+  lifted and a test that changing an `ExternalName` Service cannot make an
+  alias lookup run unbounded or disrupt unrelated queries, or the
+  restriction kept and documented.
 
 ### Removing a deprecated feature
 
@@ -1118,9 +1393,8 @@ corresponding restore behavior must be documented and tested.
 
 The required teardown order is:
 
-1. Prevent acceptance of unvalidated non-empty `responseRules`. While the
-   API still accepts the field, equivalent admission protection must
-   remain effective; reconciliation alone is not a substitute.
+1. Prevent acceptance of unvalidated non-empty `responseRules`: the
+   webhook stays registered while the API still accepts the field.
 2. The DNS Operator removes the `ValidatingWebhookConfiguration` once the
    DNS CRD schema no longer accepts `responseRules`, and waits until it is
    gone.
@@ -1146,15 +1420,25 @@ availability, admission registration, and the webhook serving components.
 These resources are created in sequence by the operator and must not be
 treated as an atomic update.
 
-Before the API accepts non-empty `responseRules`, the registration must be
-effective for matching requests. If the registered webhook is temporarily
-unavailable, `failurePolicy: Fail` rejects those requests rather than
-allowing unchecked rules. Merely observing the registration object is not
-sufficient test evidence; admission behavior must be exercised.
+The CRD exposes `spec.responseRules` as soon as the feature gate is
+enabled, while the webhook still needs its serving certificate and an
+available replica before it can validate requests. The operator therefore
+registers the webhook as soon as the feature gate is enabled, before its
+endpoint is ready, and `failurePolicy: Fail` rejects matching requests
+until the webhook can validate them (see
+[Admission Webhook Lifecycle and Failure Handling](#admission-webhook-lifecycle-and-failure-handling)).
+The interval before the API server has observed that registration,
+typically seconds, is covered by reconcile-time validation: a rule
+written then is never served unless it passes the same full set of checks
+the webhook runs. Early registration narrows this window but cannot close
+it, since the API server enforces a webhook only once it has observed the
+registration object — which is also why merely
+observing the registration object is not sufficient test evidence;
+admission behavior must be exercised.
 
-The inverse ordering applies during removal: prevent acceptance of
-unvalidated non-empty `responseRules` before unregistering the webhook,
-then remove its serving components. The status-update and remove-all-rules
+The inverse ordering applies during removal: unregister the webhook only
+after the schema no longer accepts non-empty `responseRules`, then remove
+its serving components. The status-update and remove-all-rules
 exclusions described above remain available throughout the transition.
 
 **Lifecycle decision:** the DNS Operator is the registration owner (see
@@ -1176,11 +1460,19 @@ Deployment readiness, and by keeping the CRD schema in place during removal.
 * Impact on existing SLIs: expected rule counts are small (capped at 100
   per the proposed `MaxItems`); the webhook's impact on API request
   latency for `DNS/default` writes has not been measured and should be
-  established during implementation rather than assumed negligible.
+  established during implementation rather than assumed negligible,
+  including the cost of the webhook-only checks, whose
+  forwarding-overlap comparison is proportional to `responseRules` times
+  the configured `spec.servers[].zones` — cheap at realistic sizes, but
+  unbounded in the schema, which is why it could not stay in CEL.
 * Failure mode: there are two distinct paths, not one. An invalid or
   conflicting submitted rule is rejected by schema/admission or the
   validating webhook before it is ever persisted, so it never reaches
-  reconciliation or CoreDNS at all. A rule that was valid when accepted but
+  reconciliation or CoreDNS at all; a rule written in the brief interval
+  before the API server has observed the webhook registration is caught by
+  reconcile-time validation instead (see
+  [Version Skew Strategy](#version-skew-strategy)). A rule that was valid
+  when accepted but
   whose generated Corefile stanza later fails validation, or whose
   protected-domain context changes after acceptance, is caught at
   reconcile time: the operator keeps serving the last-known-good Corefile
@@ -1193,6 +1485,17 @@ Deployment readiness, and by keeping the CRD schema in place during removal.
 
 ## Support Procedures
 
+* Rules that appear configured but have no effect are diagnosed by
+  checking the `DNS/default` status conditions first, in two specific
+  cases. On a cluster whose `Infrastructure.status.controlPlaneTopology`
+  is `External`, `spec.responseRules` is writable but nothing serves it
+  until HCP support lands; the unsupported-topology condition says so,
+  and the write having succeeded is expected rather than a symptom. On a
+  cluster where the gate was only just enabled, a rule written before
+  the API server observed the webhook registration can be stored
+  unvalidated and then excluded at reconcile; the condition names the
+  rule and the reason. In both cases the rule is present in the spec and
+  absent from the served Corefile, which is the signature to look for.
 * An admission-time rejection (schema/CEL or the validating webhook) and a
   reconciliation-time status condition are distinct and must not be
   confused: a rejected submission is never written to `DNS/default` at
@@ -1201,8 +1504,11 @@ Deployment readiness, and by keeping the CRD schema in place during removal.
   and it does not itself create a new rejected-rule status entry. A
   `DNS/default` status condition, by contrast, only ever reflects a rule
   that was accepted at submission but later failed reconcile-time
-  validation (a generated-stanza error, or a protected-domain context
-  change after acceptance) — it is visible via the status condition,
+  validation (a generated-stanza error, a protected-domain context
+  change after acceptance, or any webhook-only check, such as a
+  `forwardPlugin`-zone overlap or an `nxdomain` rule above a positive
+  rule, on a rule written before the API server
+  had observed the webhook registration) — it is visible via the status condition,
   naming the offending rule and the reason, and removing the offending
   entry from `spec.responseRules` and resubmitting clears it on the next
   reconcile.
