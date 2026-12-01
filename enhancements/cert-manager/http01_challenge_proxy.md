@@ -12,7 +12,7 @@ approvers:
 api-approvers:
   - "@tgeer"
 creation-date: 2025-03-28
-last-updated: 2026-07-17
+last-updated: 2026-12-01
 status: implementable
 tracking-link:
   - https://issues.redhat.com/browse/CNF-18992
@@ -73,7 +73,8 @@ The HTTP01 Challenge Proxy will be implemented as a controller within the **cert
 **Deployment Architecture:**
 - **Operator Integration**: This feature is managed by the cert-manager-operator, not as part of the core OpenShift payload
 - **Day-2 Feature**: This is an optional feature that can be enabled as a day-2 operation after cert-manager-operator installation
-- **Conditional Deployment**: The MachineConfig is only deployed when an `HTTP01Proxy` CR is created with `mode` set to `DefaultDeployment`
+- **Feature Gate**: The controller is behind the `HTTP01Proxy` operator feature gate, which is Technology Preview and disabled by default. Administrators enable it with `UNSUPPORTED_ADDON_FEATURES=HTTP01Proxy=true` on the operator Subscription.
+- **Conditional Deployment**: The MachineConfig is only deployed when the cluster-scoped `HTTP01Proxy` CR named `cluster` exists. The presence of the CR is the only switch; its spec is empty.
 - **Platform Targeting**: Limited to baremetal platforms where HTTP01 challenges are needed for API certificates
 
 **Operational Responsibilities:**
@@ -92,20 +93,20 @@ A new CRD `http01proxies.operator.openshift.io` will be added to the cert-manage
 **API Definition in api/operator/v1alpha1/:**
 
 ```go
+// HTTP01Proxy enables HTTP-01 ACME challenges for API endpoint certificates on BareMetal
+// by applying nftables DNAT/SNAT rules via MachineConfig on control plane nodes.
+// The name must be `cluster` to make HTTP01Proxy a singleton.
+//
 // +genclient
+// +genclient:nonNamespaced
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:path=http01proxies,scope=Namespaced,categories={cert-manager-operator},shortName=http01proxy
-
-// HTTP01Proxy describes the configuration for the HTTP01 challenge proxy
-// that redirects traffic from the API endpoint on port 80 to ingress routers.
-// This enables cert-manager to perform HTTP01 ACME challenges for API endpoint certificates.
-// The name must be `default` to make HTTP01Proxy a singleton.
-//
-// When an HTTP01Proxy is created, a MachineConfig is deployed to configure nftables DNAT rules on control plane master nodes.
-//
-// +kubebuilder:validation:XValidation:rule="self.metadata.name == 'default'",message="http01proxy is a singleton, .metadata.name must be 'default'"
+// +kubebuilder:resource:path=http01proxies,scope=Cluster,categories={cert-manager-operator},shortName=http01proxy
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
+// +kubebuilder:printcolumn:name="Message",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].message"
+// +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name == 'cluster'",message="http01proxy is a singleton, .metadata.name must be 'cluster'"
 // +operator-sdk:csv:customresourcedefinitions:displayName="HTTP01Proxy"
 type HTTP01Proxy struct {
     metav1.TypeMeta `json:",inline"`
@@ -126,22 +127,15 @@ type HTTP01Proxy struct {
 }
 
 // HTTP01ProxySpec is the specification of the desired behavior of the HTTP01Proxy.
-type HTTP01ProxySpec struct {
-    // mode controls whether the HTTP01 challenge DNAT rules are active and how they should be deployed.
-    // DefaultDeployment enables the feature with default configuration.
-    // +kubebuilder:validation:Enum=DefaultDeployment
-    // +required
-    Mode string `json:"mode"`
-}
+// Spec is intentionally empty; presence of the CR enables the MachineConfig deployment.
+type HTTP01ProxySpec struct{}
 
 // HTTP01ProxyStatus is the most recently observed status of the HTTP01Proxy.
 type HTTP01ProxyStatus struct {
-    // conditions holds information about the current state of the HTTP01 proxy MachineConfig deployment.
-    // +patchMergeKey=type
-    // +patchStrategy=merge
-    // +listType=map
-    // +listMapKey=type
-    Conditions []metav1.Condition `json:"conditions,omitempty"`
+    // conditions holds information about the current state of the HTTP01 proxy deployment.
+    // ConditionalStatus is the shared Ready/Degraded conditions type used by the
+    // other cert-manager-operator CRDs (for example IstioCSR).
+    ConditionalStatus `json:",inline,omitempty"`
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -164,31 +158,30 @@ type HTTP01ProxyList struct {
 apiVersion: operator.openshift.io/v1alpha1
 kind: HTTP01Proxy
 metadata:
-  name: default
-  namespace: cert-manager-operator
-spec:
-  mode: DefaultDeployment
+  name: cluster
+spec: {}
 ```
 
 **Status Conditions:**
 
+The controller uses the shared cert-manager-operator condition handling. A successful reconcile reports:
+
 ```yaml
 status:
   conditions:
-    - type: Ready
-      status: "True"
-      lastTransitionTime: "2025-05-12T00:00:00Z"
-      reason: "MachineConfigApplied"
-      message: "DNAT MachineConfig has been applied to master nodes"
     - type: Degraded
       status: "False"
-      lastTransitionTime: "2025-05-12T00:00:00Z"
-      reason: "MachineConfigHealthy"
-      message: "MachineConfig is deployed and nftables DNAT rules are active"
+      reason: Ready
+    - type: Ready
+      status: "True"
+      reason: Ready
+      message: "reconciliation successful"
 ```
 
+A non-retryable error, such as an unsupported platform, sets `Degraded=True` with reason `Failed` and the error in the message. A retryable error sets `Ready=False` with reason `Progressing`.
+
 This design ensures that:
-- Only one HTTP01Proxy configuration can exist per namespace (enforced by the singleton validation on the CR name)
+- Only one HTTP01Proxy configuration can exist per cluster (the CR is cluster-scoped, and CEL validation requires the name `cluster`)
 - The cert-manager-operator manages this configuration following the same pattern as IstioCSR
 - The feature is optional and can be enabled/disabled as a day-2 operation
 
@@ -196,18 +189,22 @@ This design ensures that:
 
 - The **cert-manager-operator** will be responsible for creating and managing a MachineConfig named `98-nftables-crtmgr-http01-dnat` on control plane master nodes.
 - **Controller Location**: The controller is implemented in `pkg/controller/http01proxy/` following the pattern of the istio-csr-controller.
-- **MachineConfig Rendering**: The controller renders the MachineConfig resource programmatically using Go templates in `pkg/controller/http01proxy/machineconfig.go`. No static manifest files in `bindata/` are required.
+- **MachineConfig Rendering**: The controller renders the MachineConfig from Go templates in `bindata/http01proxy/` (`machineconfig.yaml.tmpl` and `nftables-rules.tmpl`), filled in by `pkg/controller/http01proxy/machineconfig.go`.
 - **Deployment Conditions**: The operator creates the MachineConfig only when:
-  - An `HTTP01Proxy` CR named `default` exists in the cert-manager-operator namespace with `mode` set to `DefaultDeployment`
-  - The cluster platform is BareMetal with distinct API and Ingress VIPs
-- **Singleton Enforcement**: Only one HTTP01Proxy configuration per namespace is supported, enforced by CEL validation on the CR name (must be `default`).
+  - The `HTTP01Proxy` feature gate is enabled
+  - The cluster-scoped `HTTP01Proxy` CR named `cluster` exists
+  - The cluster platform is BareMetal with distinct API and Ingress VIPs, paired by IP family (IPv4, IPv6 and dual-stack are supported; zoned IPv6 VIPs are rejected)
+- **Singleton Enforcement**: Only one HTTP01Proxy per cluster is supported, enforced by CEL validation on the CR name (must be `cluster`).
+- **Reconciliation**: A single reconcile worker. The controller reads `infrastructure/cluster` on each reconcile (no platform cache) and reads its MachineConfig directly, without an informer.
+- **Change Detection**: The controller stores a SHA-256 fingerprint of the rendered MachineConfig spec in the `operator.openshift.io/http01-proxy-config-fingerprint` annotation. It updates the MachineConfig only when that fingerprint changes.
+- **RBAC**: The operator is granted `create` on `machineconfigs`, plus `get`, `update` and `delete` only on the MachineConfig named `98-nftables-crtmgr-http01-dnat`. It has no `list` or `watch` on MachineConfigs.
 - The implementation relies on `nftables` for traffic redirection, which must be supported and enabled on the cluster nodes.
 
 **MachineConfig Contents:**
 
 The MachineConfig delivers two components to master nodes via Ignition:
 
-1. **nftables config file** at `/etc/sysconfig/nftables-crtmgr-http01.conf`:
+1. **nftables config file** at `/etc/sysconfig/nftables-crtmgr-http01.conf` (mode `0600`). One rule pair is rendered per IP family; the IPv4 form is shown, and IPv6 uses `ip6` with a bracketed `[<INGRESS_VIP>]:80` target:
    ```text
    table inet crtmgr_http01_dnat
    delete table inet crtmgr_http01_dnat
@@ -224,13 +221,13 @@ The MachineConfig delivers two components to master nodes via Ignition:
    ```
 
 2. **Systemd oneshot service** (`crtmgr-http01-dnat.service`):
-   - At startup: enables `net.ipv4.ip_forward` via sysctl, loads the nftables config, and inserts iptables FORWARD rules (idempotent via `-C` check before `-I` insert)
-   - At stop: deletes the nftables table and removes the iptables FORWARD rules
-   - Uses `RemainAfterExit=yes` to keep the rules active
+   - At startup: enables IP forwarding for each family via sysctl, loads the nftables config, and inserts the iptables/ip6tables FORWARD rules (idempotent via `-C` check before `-I` insert)
+   - At stop: deletes the nftables table and removes the FORWARD rules
+   - Uses `RemainAfterExit=yes` to keep the rules active, and has no `ExecReload` (see Drawbacks)
 
-**Why iptables FORWARD rules alongside nftables NAT:** OpenShift's FORWARD chain uses iptables-nft with `policy DROP`. The kernel evaluates both iptables-nft and native nftables hooks, so both must ACCEPT for forwarded packets to pass. Two FORWARD rules are added:
-- `-p tcp -d <INGRESS_VIP>/32 --dport 80 -j ACCEPT` — allows new TCP connections to port 80 on the Ingress VIP
-- `-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT` — allows return traffic for established connections
+**Why iptables FORWARD rules alongside nftables NAT:** OpenShift's FORWARD chain uses iptables-nft with `policy DROP`. With OVN-Kubernetes restricted forwarding, the ip6tables FORWARD policy is also DROP. The kernel evaluates both iptables-nft and native nftables hooks, so both must ACCEPT for forwarded packets to pass. Two FORWARD rules are added per family (`/32` for IPv4, `/128` for IPv6):
+- `-p tcp -d <INGRESS_VIP>/32 --dport 80 -j ACCEPT`: allows new TCP connections to port 80 on the Ingress VIP
+- `-p tcp -s <INGRESS_VIP>/32 --sport 80 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT`: allows the router's replies for those connections
 
 **MachineConfig Rollout:** The MCO (Machine Config Operator) handles rolling out the MachineConfig to master nodes. This involves a rolling reboot of master nodes, managed by the MCO with proper drain/cordon to maintain cluster availability.
 
@@ -255,12 +252,13 @@ The MachineConfig delivers two components to master nodes via Ignition:
   - **Non-ACME Traffic**: Any other HTTP traffic to the API VIP on port 80 is also forwarded. In standard OpenShift deployments, no services listen on API VIP port 80, so this has no practical impact.
   - **HTTPS Traffic**: All HTTPS traffic (port 443) to the API endpoint continues to function normally and is completely unaffected by the DNAT rules.
 - **Monitoring**: The controller logs reconciliation events. On the nodes, `journalctl -u crtmgr-http01-dnat.service` shows nftables rule loading status. The nftables table can be inspected with `nft list table inet crtmgr_http01_dnat`.
-- **Configuration Management**: The operator watches the HTTP01Proxy CR for configuration changes and reconciles the MachineConfig state accordingly. It also watches `infrastructure/cluster` for VIP changes, invalidating its platform cache and re-rendering the MachineConfig if VIPs change.
+- **Configuration Management**: The operator watches the HTTP01Proxy CR for configuration changes and reconciles the MachineConfig state accordingly. It also watches `infrastructure/cluster` and re-renders the MachineConfig if the VIPs change.
 
 ### Drawbacks
 
 1. **Dependency on nftables**: The solution relies on `nftables`, which may not be available or enabled on all environments.
-2. **Node Reboot Required**: MachineConfig rollout requires MCO-managed node reboots. Applying or removing the MachineConfig will cause master nodes to be rebooted, which introduces temporary disruption during rollout.
+2. **Node Reboot Required**: MachineConfig rollout requires MCO-managed node reboots. Master nodes are rebooted one at a time when the CR is created or deleted, when the API or Ingress VIPs change, and when an operator upgrade changes the rendered MachineConfig.
+   The operator does not manage the cluster's node disruption policy. Administrators who want to avoid these reboots can add `Restart` actions for the rules file and the unit to `spec.nodeDisruptionPolicy`. `Reload` must not be used, because the unit has no `ExecReload`.
 3. **Node-Level Network Modification**: The solution modifies node-level network configuration via MachineConfig, adding nftables rules and a systemd service. While lightweight, this introduces kernel-level packet forwarding that must be coordinated with other networking components.
 4. **No Path-Based Filtering**: Unlike a reverse proxy approach, the DNAT rules forward all port 80 traffic to the API VIP, not just ACME challenge paths. This is acceptable in standard deployments where nothing else listens on API VIP port 80.
 
@@ -330,12 +328,17 @@ More information about the investigation can be found in the [certificate manage
 - **2025-03-28**: Enhancement proposal created.
 - **2026-01-26**: Updated to use cert-manager-operator CRD approach following istio-csr-controller pattern.
 - **2026-07-17**: Updated to MachineConfig-based DNAT approach, replacing DaemonSet + reverse proxy design. Implementation in [openshift/cert-manager-operator#459](https://github.com/openshift/cert-manager-operator/pull/459).
+- **2026-11-04**: [openshift/cert-manager-operator#459](https://github.com/openshift/cert-manager-operator/pull/459) merged. The API became a cluster-scoped singleton named `cluster` with an empty spec, with IPv4, IPv6 and dual-stack support.
+- **2026-11-19**: [openshift/cert-manager-operator#539](https://github.com/openshift/cert-manager-operator/pull/539) merged: MachineConfig RBAC scoped to the one named object, `ExecReload` removed, and the feature gate labeled TechPreview.
+- **2026-12-01**: Shipped as Technology Preview in cert-manager-operator v1.21.0. Updated this document to match the shipped design.
 
 ### References
 
 - [Cert Manager Expansion JIRA Epic](https://issues.redhat.com/browse/CNF-18992)
 - [ACME HTTP01 Challenge](https://letsencrypt.org/docs/challenge-types/#http-01-challenge)
 - [HTTP01 Proxy MachineConfig Implementation (PR #459)](https://github.com/openshift/cert-manager-operator/pull/459)
+- [HTTP01 Proxy review follow-ups (PR #539)](https://github.com/openshift/cert-manager-operator/pull/539)
+- [HTTP01 Proxy operator documentation](https://github.com/openshift/cert-manager-operator/blob/master/docs/http01_proxy.md)
 - [Istio-CSR Controller Enhancement](istio-csr-controller.md)
 - [OpenShift MachineConfig Documentation](https://docs.openshift.com/container-platform/latest/post_installation_configuration/machine-configuration-tasks.html)
 
@@ -363,7 +366,7 @@ For standalone clusters, the DNAT rules ensure that HTTP01 challenges for the AP
 
 #### Single-node Deployments or MicroShift
 
-In SNO or MicroShift deployments, the DNAT rules are not strictly required, as the API and wildcard FQDNs resolve to the same IP. The controller handles MicroShift gracefully — if the `Infrastructure` or `MachineConfig` CRDs are not available, the controller sets a `Degraded` status condition with an informational message rather than failing.
+In SNO or MicroShift deployments, the DNAT rules are not strictly required, as the API and wildcard FQDNs resolve to the same IP. The controller handles MicroShift gracefully. If the `Infrastructure` CRD is not served, the controller skips that watch and treats the platform as unsupported. It then sets a `Degraded` status condition instead of failing.
 
 #### OpenShift Kubernetes Engine
 
@@ -385,6 +388,8 @@ OKE clusters will have full support for the HTTP01 challenge DNAT feature.
 - The feature is implemented and tested in development environments.
 - Documentation is available for deploying and configuring the HTTP01Proxy CR.
 
+The feature reached Tech Preview in cert-manager-operator v1.21.0, behind the `HTTP01Proxy` feature gate.
+
 ### Tech Preview -> GA
 
 - The feature is deployed in production environments and successfully handles HTTP01 challenges for various OCP topologies.
@@ -396,7 +401,8 @@ This enhancement does not deprecate any existing features.
 
 ## Upgrade / Downgrade Strategy
 
-- The MachineConfig is managed declaratively by the controller. On operator upgrade, the controller re-renders the MachineConfig template and compares the spec with the existing MachineConfig. If changes are detected (e.g., VIP changes, template updates), the MachineConfig is updated and the MCO will perform a rolling reboot of master nodes.
+- The MachineConfig is managed declaratively by the controller. On operator upgrade, the controller re-renders the MachineConfig template and compares its fingerprint with the one recorded on the existing MachineConfig. If they differ (for example because of VIP changes or template updates), the MachineConfig is updated and the MCO performs a rolling reboot of master nodes.
+  With automatic Subscription approval, this can happen as soon as the upgrade lands, so `installPlanApproval: Manual` is recommended while the feature is in use.
 - If no changes are detected, the MachineConfig is left unchanged and no reboots occur.
 - **Downgrade**: If the operator is downgraded to a version that does not include the HTTP01Proxy controller, the MachineConfig will remain on the cluster. Administrators should delete the `HTTP01Proxy` CR before downgrading to trigger finalizer-based cleanup of the MachineConfig.
 - The nftables rules and systemd service templates should maintain backwards compatibility to minimize upgrade risks.
@@ -443,7 +449,7 @@ If the MachineConfig fails to apply (e.g., MCO degraded or MachineConfigPool stu
 ### Disabling the API Extension
 
 - **How to disable**:
-  - Delete the `HTTP01Proxy` CR from the cert-manager-operator namespace.
+  - Delete the cluster-scoped `HTTP01Proxy` CR named `cluster` (`oc delete http01proxy cluster`).
   - The controller's finalizer will delete the MachineConfig. The MCO will remove the nftables rules and systemd service from master nodes (requires reboot).
 - **Consequences**:
   - HTTP01 challenges for the API endpoint will not be possible.
@@ -476,7 +482,7 @@ If the MachineConfig fails to apply (e.g., MCO degraded or MachineConfigPool stu
 
 To list all resources created for the HTTP01 proxy deployment:
 ```bash
-oc get http01proxy default -n cert-manager-operator
+oc get http01proxy cluster
 oc get machineconfig 98-nftables-crtmgr-http01-dnat
 oc get machineconfigpool master
 ```
