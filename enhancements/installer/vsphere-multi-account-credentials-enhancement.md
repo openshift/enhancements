@@ -2,6 +2,7 @@
 title: vsphere-multi-account-credentials-enhancement
 authors:
   - "@rvanderp"
+  - "@vr4manta"
 reviewers:
   - "@jcpowermac, for vSphere platform expertise, please review privilege definitions and vCenter integration"
   - "@patrickdillon, for installer team review, please review installation workflow changes"
@@ -11,7 +12,7 @@ approvers:
 api-approvers:
   - "@everettraven"
 creation-date: 2026-01-28
-last-updated: 2026-10-27
+last-updated: 2026-12-02
 status: provisional
 tracking-link:
   - "https://issues.redhat.com/browse/SPLAT-2964"
@@ -121,7 +122,7 @@ This enhancement extends OpenShift to support administrator-provisioned, per-com
 3. **OpenShift Installer** parses `install-config.yaml`, validates that the `VSpherePerComponentScopedCreds` feature gate is enabled, that `credentialsMode` is `Manual`, that the installation is not agent-based, that top-level `user`/`password` fields are omitted, and that all four component credentials are non-empty strings.
 4. **Installer Pre-flight & Pre-installation** uses the `machineManagement` credential for all vCenter client interactions (e.g., verifying datacenters, datastores, networks, and cloning templates), validates the `machineManagement` privileges against the installer privilege matrix, and separately connects with the `storage`, `cloudControllerManager`, and `vsphereProblemDetector` credentials to validate each against its own component privilege matrix.
 5. **Manifest Generation** creates Secrets in target namespaces for `credentialsMode: Manual` or generates CAPI identity secrets with `machineManagement` credentials.
-6. **Day-2 Operation & Rotation** allows updating individual target Secrets in their respective namespaces independently.
+6. **Day-2 Operation & Rotation** allows updating individual target Secrets in their respective namespaces independently. In installer-provisioned clusters the `machineManagement` account is also embedded in the CAPV identity Secrets (`vsphere-creds-<index>`, referenced by each `VSphereCluster.spec.identityRef`), which are separate from the five component Secrets and must be updated as well when that account rotates.
 
 ### API Extensions
 
@@ -181,8 +182,8 @@ type Platform struct {
 type VCenter struct {
     Server string `json:"server"`
 
-    // User is the username to use when connecting to vCenter (used when credentialType is global).
-    User string `json:"user,omitempty"`
+    // Username is the username to use when connecting to vCenter (used when credentialType is global).
+    Username string `json:"user,omitempty"`
 
     // Password is the password for the user (used when credentialType is global).
     Password string `json:"password,omitempty"`
@@ -248,9 +249,13 @@ The installer validates `platform.vsphere` according to strict mutual exclusivit
    - `user` and `password` on every `vcenters[]` item **are required**.
    - `componentCredentials` on every `vcenters[]` item **must not be set**. Setting `componentCredentials` results in a validation error (`must not be set when credentialType is global`).
 
-3. **Unknown values** of `credentialType` are rejected with a `NotSupported` error listing `global` and `component-scoped` as the supported values.
+3. **Duplicate `vcenters[].server` values** are rejected regardless of `credentialType`. `Platform.CredentialsForVCenter(server)` resolves credentials by exact server match and returns the first match, so a duplicate entry would make a later credential set unreachable; validation tracks previously seen server values and reports the duplicate.
+
+4. **Unknown values** of `credentialType` are rejected with a `NotSupported` error listing `global` and `component-scoped` as the supported values.
 
 Note: `credentialsMode: Manual` is now an accepted credentials mode for the vSphere platform in install-config validation (previously only Passthrough was permitted).
+
+Note: legacy single-vCenter configuration remains supported. Before platform validation, the installer's existing install-config conversion (`pkg/types/vsphere/conversion`) upconverts the deprecated top-level `vcenter`, `username`, and `password` fields (along with the other deprecated single-vCenter topology fields) into a single `vcenters[]` entry. `credentialType: global` then resolves credentials from `vcenters[].user`/`password` exactly as before, so this enhancement introduces no new decoder or migration and does not change the behavior of existing install configs.
 
 #### Install-Time Component Privilege Validation
 
@@ -289,8 +294,9 @@ Clusters installed with `global` credentials can be converted to `component-scop
 2. **Switch CCO to Manual mode:** `oc patch cloudcredential cluster --type merge -p '{"spec":{"credentialsMode":"Manual"}}'`. Ordering matters: while CCO runs in its default (passthrough-behaving) mode, it synchronizes each component Secret from the root Secret and would revert any replaced component Secret on the next sync.
 3. **Remove the root Secret:** delete `kube-system/vsphere-creds` so no component can fall back to the global account.
 4. **Replace the component Secrets:** recreate the five component Secrets (same names, namespaces, and account assignments as the installer-generated table above), each containing `<vcenter-server>.username`/`<vcenter-server>.password` key pairs for every configured vCenter. The Machine API and Machine Config Operator Secrets both use the `machineManagement` account.
-5. **Verify:** confirm the affected ClusterOperators (`cloud-credential`, `machine-api`, `machine-config`, `storage`, `cloud-controller-manager`) report `Available=True`/`Degraded=False`; restart consuming deployments/daemonsets if mounted Secrets do not refresh promptly; exercise each component (machine-set scale, PVC create/delete on a vSphere StorageClass, `vsphere://` node provider IDs, detector checks).
-6. **Retire the global account** once every component is verified.
+5. **Replace the CAPV identity Secrets (installer-provisioned clusters):** if the cluster runs CAPV, the `vsphere-creds-<index>` Secrets referenced by each `VSphereCluster.spec.identityRef` (in the CAPV namespace, for example `openshift-cluster-api-guests`) still contain the global account. Recreate each one with the `machineManagement` account for its vCenter, using the plain `username`/`password` keys CAPV expects (not the `<vcenter-server>.username`/`<vcenter-server>.password` pairs used by the component Secrets), then restart the CAPV controller manager so it re-reads the updated identity.
+6. **Verify:** confirm the affected ClusterOperators (`cloud-credential`, `machine-api`, `machine-config`, `storage`, `cloud-controller-manager`) report `Available=True`/`Degraded=False`; restart consuming deployments/daemonsets if mounted Secrets do not refresh promptly; exercise each component (machine-set scale, PVC create/delete on a vSphere StorageClass, `vsphere://` node provider IDs, detector checks) and confirm CAPV can still provision or delete a machine.
+7. **Retire the global account** once every component, including CAPV, is verified.
 
 #### Installer-Side Credential Selection
 
@@ -315,7 +321,7 @@ func (p *Platform) CredentialsForVCenter(server string) (Credential, error) {
             return credential, nil
         }
 
-        return Credential{User: vcenter.User, Password: vcenter.Password}, nil
+        return Credential{User: vcenter.Username, Password: vcenter.Password}, nil
     }
     return Credential{}, fmt.Errorf("vcenter %s not found", server)
 }
@@ -344,6 +350,7 @@ Each Secret's data contains `<server>.username` and `<server>.password` keys per
 | Misconfiguration of component credentials | Enforce strict schema validation on `install-config.yaml` at install time, plus install-time privilege validation against per-component matrices |
 | Misleading problem-detector self-privilege reports with a restricted detector account | Separate or redirect the detector's `CheckAccountPermissions` to the machine-management identity; documented as a known caveat in the privilege matrix |
 | Converting a cluster while CCO is in default mode reverts component Secrets | Conversion procedure mandates switching CCO to Manual mode and deleting the root Secret before replacing component Secrets |
+| Forgetting the CAPV identity Secrets with the global account after conversion | Conversion procedure updates each `vsphere-creds-<index>` identity Secret and restarts CAPV before the global account is retired |
 | Exposing secrets in `install-config.yaml` | Installer redacts component credentials from rendered install-config; enforce restricted file permissions |
 
 ### Drawbacks
@@ -358,8 +365,8 @@ Each Secret's data contains `<server>.username` and `<server>.password` keys per
 
 ## Test Plan
 
-- **Unit Tests:** Validate schema enums, mutual exclusivity rules, feature gate and credentialsMode requirements, agent-based rejection, `Platform.CredentialsForVCenter` credential selection, component privilege matrices, manual secret generation (including multi-vCenter key accumulation and MCO secret), CAPI credential secret generation, and password redaction.
-- **Integration Tests:** Verify manifest generation for both global and component-scoped credentials in manual and automatic modes.
+- **Unit Tests:** Validate schema enums, mutual exclusivity rules, feature gate and credentialsMode requirements, agent-based rejection, duplicate `vcenters[].server` rejection, `Platform.CredentialsForVCenter` credential selection, component privilege matrices, manual secret generation (including multi-vCenter key accumulation and MCO secret), CAPI credential secret generation, upconversion of legacy single-vCenter install configs under `credentialType: global`, and password redaction.
+- **Integration Tests:** Verify manifest generation for global credentials in automatic and manual modes, and for component-scoped credentials in manual mode.
 - **E2E Tests:** Execute full installation and day-2 cluster operations with `platform.vsphere.credentialType: component-scoped`.
 
 ## Graduation Criteria
@@ -388,7 +395,9 @@ Each Secret's data contains `<server>.username` and `<server>.password` keys per
 
 ## Version Skew Strategy
 
-Older clients ignore `credentialType` and default to global credential handling. Component operators accept updated secrets independently during rolling updates.
+`credentialType` is consumed only by the installer; running cluster components consume the generated Secrets and do not read the field, so component operators accept updated Secrets independently during rolling updates.
+
+An installer that predates this feature does not understand `credentialType`. It ignores the field, treats the configuration as global, and then fails platform validation because `user` and `password` are omitted from every `vcenters[]` entry (and `componentCredentials` is not part of its schema). A component-scoped install config therefore has no migration path to an older installer and must be consumed by an installer version that supports the feature, which is gated by `VSpherePerComponentScopedCreds`. Configuration that uses `credentialType: global` (or omits it) remains consumable by older and newer installers.
 
 ### Feature Gate
 
@@ -401,5 +410,5 @@ Older clients ignore `credentialType` and default to global credential handling.
 
 ## Support Procedures
 
-- **Diagnosis:** Inspect target Secrets in `openshift-machine-api`, `openshift-machine-config-operator`, `openshift-cluster-csi-drivers`, `openshift-cloud-controller-manager`, and `openshift-cluster-storage-operator`.
-- **Remediation:** Update the relevant Secret with valid credentials for the failing component.
+- **Diagnosis:** Inspect target Secrets in `openshift-machine-api`, `openshift-machine-config-operator`, `openshift-cluster-csi-drivers`, `openshift-cloud-controller-manager`, and `openshift-cluster-storage-operator`. For machine provisioning failures on CAPI-based clusters, also inspect the CAPV identity Secrets (`vsphere-creds-<index>`, in the namespace that holds the `VSphereCluster` that references them, for example `openshift-cluster-api-guests`).
+- **Remediation:** Update the relevant Secret with valid credentials for the failing component. Rotating the `machineManagement` account requires updating both the Machine API component Secret and every CAPV identity Secret, then restarting the CAPV controller manager so it re-reads the identity.
