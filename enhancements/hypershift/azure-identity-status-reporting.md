@@ -1,8 +1,9 @@
 ---
 title: azure-identity-status-reporting
 authors:
-  - "@muraee"
+  - "@zgalor"
 reviewers:
+  - "@muraee"
   - "@vismishr, for managed Azure (ARO HCP) identity configuration and CPO reconciliation"
   - "@machi1990, for ARO HCP identity replacement consumer requirements"
 approvers:
@@ -10,7 +11,7 @@ approvers:
 api-approvers:
   - "@everettraven"
 creation-date: 2026-09-24
-last-updated: 2026-12-01
+last-updated: 2026-12-03
 status: provisional
 tracking-link:
   - https://redhat.atlassian.net/browse/CNTRLPLANE-4491
@@ -138,7 +139,7 @@ scope.
    current observation matching its desired reference.
 4. RP uses the HC condition to show cluster-wide progress. Before recording a
    replacement as applied, it checks every affected control-plane role on its
-   CPC and data-plane role on HCP against the current HCP UID, generation and
+   CPC and data-plane role on HCP against the current HCP generation and the
    operation target. Retiring the old identity also requires the workload
    evidence described under [CAPZ rollout and cleanup](#capz-rollout-and-cleanup).
    See [Reading an individual role from the RP](#reading-an-individual-role-from-the-rp).
@@ -243,9 +244,8 @@ data-plane MSI client ID fields remain unchanged.
 | Existing API type | Proposed addition |
 | --- | --- |
 | `ManagedIdentity` in `HostedClusterSpec` and `HostedControlPlaneSpec` | `credentialsSecretVersion` beside `credentialsSecretName` and `objectEncoding` at `spec.platform.azure.azureAuthenticationConfig.managedIdentities.controlPlane.<role>` and `spec.secretEncryption.kms.azure.kms`. |
-| `ControlPlaneComponentStatus` | `azureIdentities` holds control-plane observations. `azureIdentitiesObservedHCPUID` identifies the HCP evaluated for the whole list. |
-| `HostedControlPlaneStatus` | `azureIdentities` beside the existing `conditions`; only HCCO-owned data-plane role observations. |
-| Each `status.azureIdentities[]` record | `scope`, `role`, the HCP `observedGeneration` evaluated for that role, and optional `appliedReference`. |
+| `ControlPlaneComponentStatus` | `azureIdentities` is a list of `AzureControlPlaneIdentityStatus` records. Each optional `appliedReference` contains a Key Vault secret name and version. |
+| `HostedControlPlaneStatus` | `azureIdentities` is a list of `AzureDataPlaneIdentityStatus` records written by HCCO. Each optional `appliedReference` contains a client ID. |
 | `HostedClusterStatus` | `AzureIdentitiesApplied` in the existing `conditions` list; no identity-record list. |
 
 On HC, the new spec member appears in context as follows:
@@ -324,8 +324,8 @@ roles and to HCP for HCCO's data-plane roles. HC adds the standard
 `AzureIdentitiesApplied` condition without a per-role list. No ACR or
 NodePool identity-status field is added.
 
-Each `(scope, role)` record contains the HCP `observedGeneration` evaluated
-for that role and an optional `appliedReference`. A complete observation can
+Each list is keyed by `role`. Both record types contain the HCP
+`observedGeneration` evaluated for that role and an optional `appliedReference`. A complete observation can
 report the old reference while all resources still carry it. If the observer
 finds mixed references, cannot read a required resource, or cannot establish
 the role's completion criteria, it omits the reference. It publishes the
@@ -343,17 +343,13 @@ metadata:
 status:
   conditions: [] # existing component conditions (Available, RolloutComplete) omitted
   observedGeneration: 42 # existing CPC field
-  azureIdentitiesObservedHCPUID: 85c22ded-313a-44b5-bad1-b133bc76d815
   azureIdentities: # NEW map list on CPC status
-  - scope: ControlPlane
-    role: Disk
+  - role: Disk
     observedGeneration: 42
     appliedReference:
-      type: CredentialsSecretName
       credentialsSecretName: disk-identity-v2
       credentialsSecretVersion: 4d71...
-  - scope: ControlPlane
-    role: File
+  - role: File
     observedGeneration: 42
     # File resources carry different versions, so appliedReference is omitted.
 ```
@@ -363,16 +359,13 @@ apiVersion: hypershift.openshift.io/v1beta1
 kind: HostedControlPlane
 metadata:
   name: example
-  uid: 85c22ded-313a-44b5-bad1-b133bc76d815
   generation: 42
 status:
   conditions: [] # existing HCP conditions omitted
   azureIdentities: # NEW map list on HCP status
-  - scope: DataPlane
-    role: Disk
+  - role: Disk
     observedGeneration: 42
     appliedReference:
-      type: ClientID
       clientID: 00000000-0000-0000-0000-000000000002
 ```
 
@@ -392,14 +385,13 @@ status:
     message: cluster-storage-operator/File has no confirmed reference
 ```
 
-The identity list is a Kubernetes map list keyed by `(scope, role)`. Each
-record requires both key fields and a positive `observedGeneration`. Scope values are
-`ControlPlane` and `DataPlane`; role values are the PascalCase forms of the
-inventory names, including `KMS`. Each CPC accepts only its assigned roles;
-HCP accepts only `DataPlane/ImageRegistry`, `DataPlane/Disk`, and
-`DataPlane/File`. The largest CPC list has the two storage roles. HCP has at
-most three records. The SMI
-creates no service-scope record.
+Each list is a Kubernetes map list with `role` as its only key. Each record
+requires a role and a positive `observedGeneration`. Role names use the
+PascalCase forms in the inventory, including `KMS`. Each CPC accepts the roles
+assigned to that component. The storage CPC has at most two records, one each
+for `Disk` and `File`. HCP accepts at most three records, one each for
+`ImageRegistry`, `Disk` and `File`. A `Disk` record on HCP and a `Disk` record
+on the storage CPC describe different consumers and are checked independently.
 
 The role's `observedGeneration` refers to the persisted HCP spec, including
 on a CPC. It advances when the observer evaluates a new HCP generation,
@@ -407,25 +399,19 @@ including an unsuccessful evaluation. Two roles on a CPC can therefore
 report different generations. The HC condition's `observedGeneration`
 continues to refer to its own HC generation.
 
-On CPC, `status.azureIdentitiesObservedHCPUID` is an optional Kubernetes UID
-string, required and nonempty whenever `azureIdentities` contains a record.
-The status writer publishes the UID and role records in one update with a
-`resourceVersion` precondition. When the HCP UID changes, that update replaces
-the whole list with only the roles evaluated against the new HCP. For example,
-a fresh disk observation cannot carry file forward from the previous HCP.
-After a conflict the writer re-reads the HCP and CPC and evaluates again.
-HCCO writes against the HCP object it read using optimistic concurrency. Its
-records are already bound to that object's `metadata.uid`.
+The CPC writer publishes each evaluated role's generation and reference
+together using a `resourceVersion` precondition. After a conflict it
+re-reads HCP and CPC and evaluates the role again. HCCO also uses optimistic
+concurrency when writing its data-plane observations to HCP.
 
-The reference is a discriminated union: `CredentialsSecretName` requires
-`credentialsSecretName` and `credentialsSecretVersion`; `ClientID` requires
-`clientID`. Exactly the matching member is populated, and the version is
-allowed only with `CredentialsSecretName`.
-Validation rejects empty values, duplicate identity-record keys, unsupported
-scope/role pairs, invalid generations, and malformed references. A missing
-or malformed observation cannot satisfy an expected role. Status contains no certificate,
-token, or secret value. CNTRLPLANE-4493's spec mirror cannot serve as an
-authoritative applied-state signal.
+The two record types have separate reference schemas. A CPC
+`appliedReference`, when present, requires both `credentialsSecretName` and
+`credentialsSecretVersion`. An HCP `appliedReference`, when present, requires
+`clientID`. Both use the value constraints of their corresponding spec fields.
+Validation rejects empty or partial references, duplicate roles within one
+list, unsupported roles and invalid generations. A missing or malformed
+observation cannot satisfy an expected role. Status contains no credential
+material. CNTRLPLANE-4493's spec mirror cannot serve as evidence of application.
 
 #### Interpreting a role observation
 
@@ -434,7 +420,7 @@ authoritative applied-state signal.
 | Current generation and verified reference equals the requested reference | This role reached its documented completion point. |
 | Current generation and verified reference differs | The role still carries a different reference. |
 | Current generation with no reference | The observer evaluated the role but could not confirm one reference across its resources. |
-| Missing role, wrong HCP UID, or wrong generation | RP lacks a current observation. |
+| Missing role or generation different from the current HCP generation | RP lacks a current observation. |
 
 Only the first case satisfies the role check. For a shared identity, RP
 checks every applicable consumer. The role record carries no failure reason.
@@ -449,15 +435,15 @@ projection before publishing the HC condition.
 
 For each aggregate reconciliation, HO:
 
-1. Reads HC at UID/generation `(C, c)` and persists its desired HCP
+1. Reads HC at generation `c` and persists its desired HCP
    projection, including managed identities, Key Vault versions, KMS,
    authentication mode, and capabilities. It captures the returned HCP
-   UID/generation `(P, p)`. HC and HCP generation numbers need not be equal.
+   generation `p`. HC and HCP generation numbers need not be equal.
 2. Verifies the applied HCP projection still corresponds to that HC
-   snapshot. For a CPC, require `status.azureIdentitiesObservedHCPUID` to
-   equal `P`. Read HCCO observations from the HCP with UID `P`. Require each expected role's `observedGeneration` to
-   equal `p`, even when the reference already matches.
-3. Compares each role's `appliedReference` with the desired typed reference
+   snapshot. For each expected role, it reads the designated CPC or HCP and
+   requires the role's `observedGeneration` to equal `p`, even when the
+   reference already matches.
+3. Compares each role's `appliedReference` with the desired reference
    for that role. Only a present, exact match satisfies the comparison.
 4. Rechecks the HC/HCP snapshots and applicable consumer membership before
    publishing. If they changed, it retries instead of attributing the result
@@ -495,10 +481,9 @@ the old and new identities, the requested references, and the affected roles.
    authentication mode, capability and KMS settings that determine membership,
    and each role's client ID or Key Vault name, tenant, secret name, version
    and encoding as applicable. If HO has yet to project a change, wait.
-3. Evaluate each affected role independently on its designated CPC or HCP. For
-   a CPC require the list's HCP UID to match. For both sources require the
-   role's HCP generation and typed reference to match the verified HCP
-   generation and the operation's desired reference.
+3. Read each affected role from its designated CPC or HCP. Require its
+   `observedGeneration` to equal the current HCP generation and its
+   `appliedReference` to match the operation's desired reference.
 4. Before recording progress, re-read HC, HCP and the affected role records
    from the management API. Retry if either object's UID or generation, role
    membership, or any relevant observation changed. Update the RP operation
@@ -506,8 +491,8 @@ the old and new identities, the requested references, and the affected roles.
    trigger this check. A reader in the management cluster can perform the
    reads on RP's behalf and return the result for the current operation.
    Record each matching role independently. Before marking the replacement
-   applied, verify every affected consumer against the same current HCP UID
-   and generation and the operation's current targets. This check also
+   applied, verify every affected consumer against the same current HCP
+   generation and the operation's current targets. This check also
    applies when HC already reports success.
 
 For example, a CPC can still report the requested secret name and version
@@ -526,8 +511,8 @@ when the desired HCP generation changes, each role must observe it again.
 
 HC publishes one standard `AzureIdentitiesApplied` condition. HO evaluates
 the following rows in order. The condition describes its last observation
-for that HC generation. Recreating HCP can leave the HC generation unchanged
-and the previous `True` visible until HO reconciles. RP may use the condition
+for that HC generation. A role observation can change before HO updates
+this condition. RP may use the condition
 to trigger a check. Recording replacement completion always requires current
 observations for the affected roles.
 
@@ -797,7 +782,7 @@ used the returned credential. Mount evidence belongs to the later phase.
 | [CNTRLPLANE-4493](https://redhat.atlassian.net/browse/CNTRLPLANE-4493) | Replace the early CPO spec mirror with current per-role generation and reference observations on existing workload CPCs and HCCO-owned HCP records. |
 | [CNTRLPLANE-4494](https://redhat.atlassian.net/browse/CNTRLPLANE-4494) | Observe the full KMS resource set on kube-apiserver CPC, including shared SPC, config Secret, and CPO mount. Verify shared writers preserve the pinned version during supported skew. |
 | [CNTRLPLANE-4495](https://redhat.atlassian.net/browse/CNTRLPLANE-4495) | Deliver per-pod mount/version evidence for non-CAPZ CSI consumers and the RP cleanup gate; resource-applied status alone cannot satisfy ARO-29197 requirement 3. |
-| [CNTRLPLANE-4496](https://redhat.atlassian.net/browse/CNTRLPLANE-4496) | Test CP, DP and KMS observation, CAPZ rollout on effective input changes, HC/HCP correlation for individual RP reads, HCP recreation, partial failures and supported skew. ACR worker identity reporting is excluded. |
+| [CNTRLPLANE-4496](https://redhat.atlassian.net/browse/CNTRLPLANE-4496) | Test CP, DP and KMS observation, CAPZ rollout on effective input changes, HC/HCP correlation for individual RP reads, stale or missing role observations, partial failures and supported skew. ACR worker identity reporting is excluded. |
 | [CNTRLPLANE-4509](https://redhat.atlassian.net/browse/CNTRLPLANE-4509) | Deliver versioned HC references and SPC pinning. Qualify the RP and refresher handoff for same-identity renewal before RP starts pinning credentials. |
 | [CNTRLPLANE-4491](https://redhat.atlassian.net/browse/CNTRLPLANE-4491) | Align acceptance criteria with existing CPC observations, HCCO-owned HCP detail, and HC aggregation; replace the superseded HC/HCP spec mirror. Exclude ACR worker identity reporting. |
 | [ARO-29197](https://redhat.atlassian.net/browse/ARO-29197) | RP owns the cleanup decision for CP/DP consumers and the suspension and recovery procedure for rollback below reporting support. Worker-node cleanup is excluded. |
@@ -807,22 +792,23 @@ used the returned credential. Mount evidence belongs to the later phase.
 - Unit tests for expected roles, disk/file independence, and A -> B -> A.
   Verify that a uniform old reference is reported, a mixed or unreadable
   resource set clears it, and recovery republishes a verified value.
-- API validation tests for bounded map lists, unique `(scope, role)` keys,
-  valid scope/role ownership, positive `observedGeneration`, the nonempty CPC
-  HCP UID when records exist, and typed references for pins and client IDs.
+- API validation tests for each resource's list bounds, unique roles, permitted
+  roles and positive `observedGeneration`. Exercise an omitted reference on
+  either surface, a CPC reference missing its version, and an HCP reference
+  missing its client ID. Verify that the two schemas expose only their own
+  reference fields and that CPC and HCP can each report `Disk`.
 - Aggregator tests for missing and stale records, omitted and mismatched
   references, and exact current matches. A component error leaves a pending
   role incomplete without attributing the error to a particular identity.
 - Aggregator tests for HC/HCP generations that differ, HC changes that leave
-  HCP unchanged, unrelated HCP changes, stale reference matches, object UID
-  replacement, concurrent spec changes, and condition-reason precedence.
-- Recreate HCP with the same name and generation. Retain a storage CPC from
-  the old HCP. Keep HC at the same generation with its previous
-  `True` condition. RP must reject the old CPC and leave the replacement
-  pending until the new HCP's affected roles qualify. HO must reject the
-  old CPC when it next aggregates. After only disk is reevaluated,
-  the CPC must publish the new UID and disk alone. A conflicting stale file
-  write cannot restore the old record or mark it current.
+  HCP unchanged, unrelated HCP changes, stale reference matches, concurrent
+  spec changes, and condition-reason precedence.
+- Update HCP in place from generation 41 to 42. If disk reports 42 and file
+  still reports 41, only disk can satisfy its role check. Even if file's
+  reference already matches or HC still shows its previous `True`, RP must
+  wait for file to report 42 before completing a replacement affecting both.
+  Repeat with a missing file record and with a record ahead of HCP. HO and
+  RP must treat the file observation as unavailable.
 - Delay HC-to-HCP projection after an encoding-only change. With disk's old
   name and version still matching and an unrelated role unversioned, RP must
   wait. After projection and a fresh disk observation, RP may record disk
@@ -917,8 +903,8 @@ pins and can apply renewals throughout the rollback window.
 
 After restoring qualified versions, HyperShift on-call forces a fresh
 evaluation at the current HCP generation. With RP still paused, clear only
-the identity records and their CPC UID, HCCO's HCP identity records and the
-HC aggregate, using status patches with resource-version preconditions.
+the CPC and HCP identity records and the HC aggregate, using status patches
+with resource-version preconditions.
 Preserve all other status, retry conflicts and enqueue the owning reconcilers.
 For each cleared source, confirm a subsequent publication by a restored
 controller. RP on-call then verifies the current role observations for every
@@ -945,8 +931,7 @@ reconciliation by both writers.
 ## Operational Aspects of API Extensions
 
 Role records change when their reference or evaluated generation changes.
-CPC also replaces its records when the observed HCP UID changes. HO updates
-HC only on meaningful changes. Measure the time from
+HO updates HC only on meaningful changes. Measure the time from
 a requested replacement to a current reference match for each role and to HC
 aggregate convergence, along with counts and ages of incomplete replacements
 and status write rates. RP uses its operation start time and subsequent
@@ -965,9 +950,11 @@ identity; a late observer alone does not make the cluster unavailable.
 ## Support Procedures
 
 Inspect HC `AzureIdentitiesApplied` reason and message. For one role, check
-that HCP contains the current HC inputs and, for a control-plane role, that the CPC's
-observed HCP UID matches HCP `metadata.uid`. Compare the role generation and reference as in
-[Reading an individual role from the RP](#reading-an-individual-role-from-the-rp). If the reference is absent or differs,
+that HCP contains the current HC inputs. Compare the role's
+`observedGeneration` with the HCP generation and its `appliedReference`
+with the operation target as described in
+[Reading an individual role from the RP](#reading-an-individual-role-from-the-rp).
+If the reference is absent or differs,
 check the component's `RolloutComplete` condition, controller logs, and the
 role's Secret, SPC, workload, or guest Secret. Check mount/use evidence
 separately before cleanup.
