@@ -17,7 +17,7 @@ approvers:
 api-approvers:
   - "@joelspeed"
 creation-date: 2026-09-04
-last-updated: 2026-12-01
+last-updated: 2026-12-02
 status: provisional
 tracking-link:
   - https://redhat.atlassian.net/browse/OCPSTRAT-3602
@@ -38,11 +38,11 @@ superseded-by: []
 ## Summary
 
 An administrator of a Single Node OpenShift (SNO) cluster on platform `None` can
-give OpenShift ownership of its API and ingress virtual IPs (VIPs) at
-installation or later, while continuing to provision the machines themselves.
-New eligible installations default to cluster-managed infrastructure DNS on the
-node address. Deploying a load balancer requires an explicit request and
-dedicated VIPs.
+give the OpenShift cluster ownership of its API and ingress virtual IPs (VIPs)
+at installation or later, while continuing to provision the machines themselves.
+With the `UnifiedClusterManagedDNSAndLB` feature gate enabled, new eligible
+installations default to cluster-managed infrastructure DNS on the node address.
+Deploying a load balancer requires an explicit request and dedicated VIPs.
 
 ## Motivation
 
@@ -64,11 +64,11 @@ cluster. An install-time option alone would leave that site with the same
 problem. [On-prem configuration][onprem-api] · [MCO template
 selection][mco-selection]
 
-[OCPSTRAT-3602][strat-3602] supplies the post-install ownership change.
-[OCPSTRAT-3609][strat-3609] supplies the related SNO DNS configuration that
-resolves cluster names to the node address. Keeping DNS and LB independently
-selectable lets small sites use that DNS service before they have VIPs to
-reserve.
+[OCPSTRAT-3609][strat-3609] already gives a gate-enabled SNO on platform
+`None` node-address DNS through an MCO-managed CoreDNS pod and host resolver.
+[OCPSTRAT-3602][strat-3602] adds an explicit choice of DNS and LB ownership
+and lets the administrator adopt dedicated VIPs after installation.
+[Merged SNO DNS implementation][sno-dns]
 
 ### User Stories
 
@@ -146,26 +146,29 @@ decision][assisted]
 
 1. Reserve dedicated VIPs reachable on the machine network, verify they are
    unused, and retain console access and the existing API/DNS path.
-2. Apply the Infrastructure policy below. Once CNO accepts it, MCO starts
-   reconciliation, including on unchanged SNO.
-3. Start the VIP services using the working API path. Verify the API through its
-   VIP and the ingress router through its VIP before publishing new managed DNS
-   answers. HAProxy's current initializer contacts `api-int`, so switching that
-   name to the new VIP too early can prevent HAProxy from starting.
-4. Wait for networking readiness. Verify external-client DNS and access, and
-   Machine Config Server (MCS) reachability/certificates on port 22623, before
-   retiring the site's previous access path. [HAProxy startup][haproxy]
+2. Apply the Infrastructure policy once. CNO acceptance starts the cutover on
+   the existing SNO.
+3. Keep the working DNS answers while starting the VIP services. Verify API
+   access through the API VIP and a route through the ingress VIP before
+   publishing either VIP in managed DNS. HAProxy starts only after its
+   initializer can reach `api-int`. After an interruption, repeat the checks
+   before advancing to DNS publication.
+4. CNO reports `Ready` after the final configuration has rolled out and the
+   published names serve API and ingress traffic. Verify DNS and access from a
+   site client, and Machine Config Server (MCS) reachability and certificates
+   on port 22623, before retiring the site's previous access path. [HAProxy startup][haproxy]
 
 #### Legacy configuration and DNS adoption
 
 A new install can omit dnsmasq. On an installed Assisted/ABI cluster,
-`50-master-dnsmasq-configuration` can still start dnsmasq and rewrite the
-resolver through a NetworkManager dispatcher. Adoption requires a recognized
-manifest **and contents**, a known writer for each service/file, and a procedure
-that retires the old writer as the replacement takes over. CNO checks
-eligibility before acceptance. Unrecognized or customized assets block adoption
-and retain working DNS. The installed handoff needs qualification with Assisted
-and MCO. Image-based installations require their own inventory. [Assisted
+`50-master-dnsmasq-configuration` can start dnsmasq and install a NetworkManager
+dispatcher that rewrites the node resolver. CNO accepts adoption only for
+recognized manifest contents with a supported handoff. The handoff transfers
+both the DNS listener and the node resolver so a later NetworkManager event
+cannot restore the old settings. For a customized or unknown configuration,
+CNO reports the conflict and leaves the working DNS path in service. Assisted
+and MCO must qualify the retirement procedure for installed clusters.
+Image-based installations require their own inventory. [Assisted
 manifest][dnsmasq]
 
 ### API Extensions
@@ -396,12 +399,13 @@ base node-IP unit with one that depends on VIPs, breaking DNS-only discovery.
 
 #### Installer, Assisted/ABI, and image-based installation
 
-Persist the installer-resolved policy for bootstrap-in-place and for the first
-in-cluster node render. Both renders must produce the same node MachineConfig
-from the same policy and release. CNO subsequently establishes the accepted
-snapshot and owns later changes. A delay before first acceptance must preserve
-the booted configuration. Bootstrap has its own MCO manifest selection and
-installer copy step. Test it independently of steady-state templates. [Bootstrap
+The installer resolves DNS and LB ownership once. Bootstrap-in-place and the
+first in-cluster MCO render use those persisted settings and produce the same
+node MachineConfig for the same release. A delayed CNO or an MCO restart
+before first acceptance preserves the booted networking. On the running
+cluster, later edits to `Infrastructure.spec.networking` take effect only after
+CNO accepts them. Bootstrap has its own MCO manifest selection and installer
+copy step. Test it independently of steady-state templates. [Bootstrap
 renderer][bootstrap]
 
 ### Risks and Mitigations
@@ -441,11 +445,12 @@ control-plane node. Managed LB also consumes resources even with one backend.
 - **MCO and CNO:** Identify the accepted policy's rendered target under
   concurrent updates and no-op renders using existing MCO reporting. Establish
   how CNO detects capable consumers during skew.
-- **Installer, MCO, and CNO:** Agree how the initial validated input survives
-  until first acceptance. Demonstrate whether DNS cutover needs one or multiple
-  MCO targets, including restart between VIP activation and DNS publication.
-- **Assisted and MCO:** Identify the supported installed dnsmasq variants, who
-  retires their files, and any required administrator steps. Qualify image-based
+- **Installer, MCO, and CNO:** Select the durable source for the installer's
+  resolved settings. Demonstrate whether one MCO target can enforce the VIP
+  checks before DNS publication across restart, or whether two targets are needed.
+- **Assisted and MCO:** Identify the supported dnsmasq variants and who retires
+  the installed MachineConfig. If the administrator must act, define the safe
+  point for that step in the cutover workflow. Qualify image-based
   adoption and additional address families separately.
 
 ## Test Plan
@@ -455,7 +460,8 @@ control-plane node. Managed LB also consumes resources even with one backend.
 | API validation and CNO `pkg/controller/infrastructureconfig` | Exercise union/list rules, one-way ownership, parent deletion, and rejected-then-corrected input. Feed CNO delayed render observations, identical targets, and failing network probes. |
 | MCO `pkg/operator`, `pkg/controller/template`, and `pkg/controller/bootstrap` | Inspect ControllerConfig inputs, decoded MachineConfig files/units, active and disabled manifests, and bootstrap/first-render equality. Cover site opt-out, DNS-only, single-backend LB, hosted exclusion, and existing on-prem/BGP/cloud paths. |
 | Installer, Assisted, and runtimecfg component tests | Verify install policy and machine-network mapping, dnsmasq omission/retention, node/upstream refresh, and one-backend reload across restart. |
-| Cluster integration | Exercise installation and Day-2 opt-in on SNO, loss of readiness, safe DNS handoff, and reboot during cutover. Verify TLS API, ingress traffic, MCS reachability, and external-client DNS. Record disruption and resource use for each qualified starting state. |
+| SNO installation and cutover | Delay CNO, edit the desired policy, and restart MCO during first boot. Verify the install settings persist until acceptance. For Day-2 opt-in, delay HAProxy and reboot before DNS publication. Verify the old path during the delay, then TLS API, ingress traffic, MCS reachability, external-client DNS, and loss of readiness. Record disruption and resource use. |
+| Installed Assisted DNS | Trigger a NetworkManager event after adoption and verify the node still resolves cluster and upstream names through the intended resolver. |
 
 ## Graduation Criteria
 
@@ -523,6 +529,7 @@ configurations.
 
 [strat-3602]: https://redhat.atlassian.net/browse/OCPSTRAT-3602
 [strat-3609]: https://redhat.atlassian.net/browse/OCPSTRAT-3609
+[sno-dns]: https://github.com/openshift/machine-config-operator/pull/6622
 [gate]:
     https://github.com/openshift/api/blob/41d935148e5e0cba1fb89c6ac086aa24aa9e4058/features/features.go#L236
 [onprem-api]:
