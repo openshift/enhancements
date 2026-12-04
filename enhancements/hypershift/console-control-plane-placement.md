@@ -453,9 +453,10 @@ platforms always set both fields, mirroring the API server's
 named-certificate pattern. For custom hostnames, a guest-supplied
 certificate takes precedence over both — see Custom hostnames.
 
-Rotation is hot-reload — the bridge reloads its key pair on every
-handshake and the kubelet refreshes secret volumes — so renewals need no
-pod rollout.
+Rotation is hot-reload for both TLS terminators — the bridge reloads
+its key pair on every handshake, and the downloads oauth-proxy reloads
+in place through the same class of machinery — so renewals need no pod
+rollout.
 
 **Certificate-reference pattern.** All HostedCluster certificate
 references in this proposal follow the same shape: optional, name-only,
@@ -768,11 +769,12 @@ otherwise `spec.console.downloadsCertSecretName`, otherwise the
 CPO-signed `cpo-downloads-serving-cert` fallback. Sharing a certificate
 between the console and downloads hostnames is rejected by design (see
 the coalescing rule under DNS and certificate management). Certificate
-renewal: the bridge hot-reloads, but the oauth-proxy sidecar's reload
-behavior is still being verified; the fallback design is for the
-operator to re-roll the downloads Deployment on a cert-Secret
-resourceVersion change — the same annotation pattern the bridge uses —
-and the doc will state the confirmed mechanism.
+renewal is confirmed hot-reload, no operator re-roll needed: the
+oauth-proxy uses the k8s dynamiccertificates machinery — fsnotify on
+`tls.crt`/`tls.key` with a one-minute fallback re-read, applied per TLS
+handshake, the same mechanism kube-apiserver uses — and the certificate
+is a full volume mount (no subPath), so the kubelet's atomic symlink
+updates propagate renewals to the sidecar.
 
 Additional download extensions served from the guest data plane are the
 exception: they keep their own guest-side ingress dependency and are out
