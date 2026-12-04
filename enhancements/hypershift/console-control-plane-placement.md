@@ -441,7 +441,16 @@ Both references are optional and name-only, and a CEL rule rejects equal
 values. Name equality is only the admission-time first line: the
 console-operator also runtime-checks the *effective* certificates for
 overlap — two differently-named secrets carrying the same wildcard
-material are the same failure, and are detected and refused. This follows a hard design principle, learned from a live
+material are the same failure, and are detected and refused. The check
+is not polling-based: the operator **watches the effective certificate
+Secrets** (reconcile triggers on their resourceVersion, the same watch
+discipline as the Routes), so overlap is re-evaluated the moment the
+material changes. Remediation is a **mount swap**: the operator
+switches the offending endpoint back to the platform certificate
+Secret and rolls that pod — the terminators hot-reload whatever is
+mounted, so a warning alone does not retract material. The exposure
+window for a rotated-in overlap is therefore bounded by the
+watch-triggered reconcile, not by the periodic requeue. This follows a hard design principle, learned from a live
 failure: **behind an SNI-routed passthrough router, no two user-facing
 hostnames may share a serving certificate.** Browsers HTTP/2-coalesce
 connections when one certificate validates both origins — the browser
@@ -657,7 +666,11 @@ platform path) > CPO-signed fallback.**
 hostname applies only when a covering certificate is available for it;
 otherwise the endpoint stays on the platform hostname and platform
 certificate, and the attempted override is recorded as a clamp. A
-hostname is never served with a certificate that does not cover it. The
+hostname is never served with a certificate that does not cover it.
+The ordering is certificate-first, always: the operator propagates the
+covering certificate Secret, waits for the deployment rollout that
+mounts it (the existing resourceVersion-annotation pattern), and only
+then flips the Route host — never host-first. The
 HCP router is SNI passthrough and terminates nothing, so whichever
 certificate wins is served by the console pod itself. Rotation is
 hot-reload for the bridge; certificate expiry becomes a
@@ -774,7 +787,13 @@ oauth-proxy uses the k8s dynamiccertificates machinery — fsnotify on
 `tls.crt`/`tls.key` with a one-minute fallback re-read, applied per TLS
 handshake, the same mechanism kube-apiserver uses — and the certificate
 is a full volume mount (no subPath), so the kubelet's atomic symlink
-updates propagate renewals to the sidecar.
+updates propagate renewals to the sidecar. Verified in the payload
+image actually in use — the release-payload oauth-proxy pinned by our
+test cluster
+(`quay.io/openshift-release-dev/ocp-v5.0-art-dev@sha256:80739ef5e8110328a2cdd13af25febd4d89fb4995263cc25b7385418f56296e0`),
+whose running container was confirmed to execute the
+dynamiccertificates path — the standard kube-apiserver serving-cert
+machinery, long-standing in oauth-proxy.
 
 Additional download extensions served from the guest data plane are the
 exception: they keep their own guest-side ingress dependency and are out
