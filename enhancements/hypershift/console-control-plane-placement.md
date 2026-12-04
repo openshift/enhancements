@@ -38,12 +38,12 @@ clusters that do not opt in see no change at all.
 
 ## Motivation
 
-On GCP hosted control planes the guest data plane is worker-only, and the
-`console` and `ingress` capabilities are disabled for guests today
-because GCP-HCP is still work in progress — a guest-side console *could*
-be implemented. The direction comes from the platform maintainers (GCP,
-ROSA and ARO agree): all of them want the console on the control-plane
-side, in order to:
+On GCP hosted control planes the guest data plane is worker-only, and
+the `console` and `ingress` capabilities are disabled for guests today
+(a guest-side console is possible in principle, but not the direction).
+The direction comes from the platform maintainers (GCP, ROSA and ARO
+agree): all of them want the console on the control-plane side, in
+order to:
 
 * **Manage the SLO of a critical platform component.** The console is how
   customers reach their cluster. Running it on the management-cluster
@@ -136,18 +136,16 @@ The console becomes a control-plane component. Concretely:
   UI and its API) — mounts platform TLS and CA bundles,
   adds the konnectivity and token-minter sidecars, applies an
   operator-side scheduling template, and creates and owns the console and
-  downloads Routes (current direction: Routes belong to the
-  console-operator, not to the platform).
+  downloads Routes.
 * **HyperShift** gains a `spec.console` field on `HostedCluster`
   (propagated to `HostedControlPlane`), a `console-operator` control-plane
   component, a gated CVO payload omit of the guest console-operator, and
   the exposure wiring around the console-operator-created Routes: the
-  platform
-  labels that admit them to its routers (who applies them is an open
-  question), the router-list entries, and the Private-scope DNS record
-  (an external-dns-annotated ExternalName Service pointing at the PSC
-  endpoint; public-scope records need no wiring — external-dns registers
-  the Routes directly). CPO creates no Routes itself.
+  platform labels CPO stamps onto them, the router-list entries, and the
+  Private-scope DNS record (an external-dns-annotated ExternalName
+  Service pointing at the PSC endpoint; public-scope records need no
+  wiring — external-dns registers the Routes directly). CPO creates no
+  Routes itself.
 * A single **placement gate** decides, identically everywhere, whether the
   console runs guest-side or control-plane-side.
 
@@ -224,12 +222,9 @@ planes. **cluster administrator** administers one hosted (guest) cluster.
    ignored rather than wondering why it had no effect.
 
 **Opt-out:** setting `placement: guest` (or clearing `spec.console`)
-disables the gate; the console-operator Deployment and the operand
-workloads it created (bridge and downloads Deployments, Services,
-ConfigMaps, Routes) are explicitly removed from the HCP namespace — the
-namespace itself lives until HostedCluster deletion, so nothing is left
-to leak — and the guest CVO re-applies the in-guest console-operator on
-its next payload reconciliation.
+disables the gate; the control-plane operands are explicitly removed
+and the guest CVO re-applies the in-guest console-operator. See
+Upgrade / Downgrade Strategy for the full rollback semantics.
 
 ### API Extensions
 
@@ -277,8 +272,8 @@ spec:
   and propagated to CPO.
 * No OCP core API changes. Guest-side `Console`, `Ingress` and
   `Authentication` resources are consumed as they are today; the
-  console-operator adds a `ConfigClamped` condition to the guest `Console` CR (a status
-  write, not an API change).
+  console-operator adds a `ConfigClamped` condition to the guest `Console` CR
+  (a status write, not an API change).
 
 Custom hostnames use the Console operator configuration surface users
 already know — the guest `Console` CR's `spec.ingress.consoleURL` and
@@ -395,46 +390,51 @@ disabled with a surfaced condition asking for an explicit hostname.
   3. the public OIDC issuer host, so discovery requests dial directly
      for any public identity provider. Token and JWKS endpoints dial
      directly when they are cloud-hosted under the cloud-API suffixes
-     or served from the issuer host itself (validated with Google);
-     for other public providers whose discovered endpoints live
-     outside those, the general case remains the open question below.
+     or served from the issuer host itself (validated with Google).
 
-  A known limitation: the NO_PROXY entries cover the issuer *host* and
-  the cloud-API domains. A non-Google identity provider whose discovered
-  token or JWKS endpoints live on other, non-cloud hosts is not covered
-  — those endpoints still go through the tunnel. Handling arbitrary
-  providers is an open question.
-  The tunnel is reserved for guest-internal destinations only: plugin
-  backends, Thanos and Alertmanager service DNS reached through the
-  guest-side agent's reverse tunnel (the agent dials out; the control
-  plane never initiates a connection into the customer VPC). This
-  split is what makes the console work on zero-worker control planes —
-  where there are no guest nodes to tunnel through — and it removes
-  the public-internet hairpin through guest nodes for traffic that was
-  never guest-side in the first place. The platform-aligned long-term
-  shape is the sidecar's own cloud-API allowlist with its
-  `--connect-directly-to-cloud-apis` flag (openshift/hypershift#10441);
-  until the component rebases onto a main containing that PR, the
-  operator-maintained `NO_PROXY` is the implemented design.
+  Everything else rides the tunnel. That is the intent for
+  guest-internal destinations — plugin backends, Thanos and
+  Alertmanager service DNS reached through the guest-side agent's
+  reverse tunnel (the agent dials out; the control plane never
+  initiates a connection into the customer VPC) — and it is what
+  makes the console work on zero-worker control planes, where there
+  are no guest nodes to tunnel through and the public-internet
+  hairpin through guest nodes is removed for traffic that was never
+  guest-side in the first place. The known limitation is the mirror
+  image of the rule: an identity provider whose discovered token or
+  JWKS endpoints live on other, non-cloud hosts is not on
+  `NO_PROXY`, so those dials also ride the tunnel — and a
+  zero-worker cluster has no agents to answer them. Extending the
+  direct-dial set to discovered endpoints is the open question
+  below. The platform-aligned long-term shape is the sidecar's own
+  cloud-API allowlist with its `--connect-directly-to-cloud-apis`
+  flag (openshift/hypershift#10441); until the component rebases onto
+  a main containing that PR, the operator-maintained `NO_PROXY` is
+  the implemented design.
 
 #### DNS and certificate management
 
 **DNS.** No new DNS machinery: both public and private records come from
 the external-dns setup the platform already runs for `api` and `oauth`,
-via its two existing sources. external-dns runs with sources `service`
-and `openshift-route` and a label filter of `route-visibility!=private`.
-Public and PublicAndPrivate consoles therefore get their record from the
-Route (the `openshift-route` source, ignoring private labels); Private
-consoles from the annotated ExternalName Service (the `service` source),
+via its two existing sources (`openshift-route` for Routes, `service`
+for annotated Services, with a `route-visibility!=private` label
+filter). Public and PublicAndPrivate consoles get their record from
+the Route; Private consoles from the annotated ExternalName Service,
 which points the hostname at the PSC endpoint inside the customer VPC.
-When a custom hostname is active, the platform default hostname's
-record is retained: the platform Route and its DNS record are
-independent of the console Route's host, so the CNAME target survives
-the override — a stated requirement the implementation preserves (the
-platform record is maintained independently of the Route host).
-Hostnames are derived (`api` → `console`, `console` → `downloads`) or set
-explicitly. The console and downloads hostnames carry separate serving
-certificates — never a shared wildcard (see below).
+One invariant is load-bearing for custom hostnames: **the platform
+default hostname's DNS record remains published and stable regardless
+of any custom hostname being active** — it is the CNAME target
+customer names point at. The mechanism keeps the two concerns apart:
+the custom hostname is served by the console Route's host, while the
+platform-hostname record is sourced by CPO from its own hostname
+resolution (`spec.console.hostname` explicit or derived) — on Private
+clusters from the ExternalName Service annotation, on public scopes
+from a platform-hostname Route or annotated Service — never from the
+console Route's host, so a hostname override cannot withdraw the
+platform record. Hostnames are derived (`api` → `console`, `console`
+→ `downloads`) or set explicitly. The console and downloads hostnames
+carry separate serving certificates — never a shared wildcard (see
+below).
 
 **Serving certificates — one per hostname, never shared.** The console
 and downloads hostnames each get their own certificate:
@@ -446,35 +446,45 @@ and downloads hostnames each get their own certificate:
 * `spec.console.downloadsCertSecretName` — the same shape for the
   downloads hostname; fallback: `cpo-downloads-serving-cert`.
 
-Both references are optional and name-only, and a CEL rule rejects equal
-values. Name equality is only the admission-time first line: the
-console-operator also runtime-checks the *effective* certificates for
-overlap — two differently-named secrets carrying the same wildcard
-material are the same failure, and are detected and refused. The check
-is not polling-based: the operator **watches the effective certificate
-Secrets** (reconcile triggers on their resourceVersion, the same watch
-discipline as the Routes), so overlap is re-evaluated the moment the
-material changes. Remediation is a **mount swap**: the operator
-switches the offending endpoint back to the platform certificate
-Secret and rolls that pod — the terminators hot-reload whatever is
-mounted, so a warning alone does not retract material. The exposure
-window for a rotated-in overlap is therefore bounded by the
-watch-triggered reconcile, not by the periodic requeue. This follows a hard design principle, learned from a live
-failure: **behind an SNI-routed passthrough router, no two user-facing
-hostnames may share a serving certificate.** Browsers HTTP/2-coalesce
-connections when one certificate validates both origins — the browser
-reuses its console connection for downloads, the router never sees a new
-SNI, and the request lands on the wrong backend. Observed live: download
-clicks reaching the console bridge and looping on an auth error. On
-GCP-HCP the platform supplies the two certificates itself; production
-platforms always set both fields, mirroring the API server's
-named-certificate pattern. For custom hostnames, a guest-supplied
-certificate takes precedence over both — see Custom hostnames.
+Both references are optional and name-only. Separation is enforced in
+three layers, because it rests on a hard design principle learned from
+a live failure: **behind an SNI-routed passthrough router, no two
+user-facing hostnames may share a serving certificate.** Browsers
+HTTP/2-coalesce connections when one certificate validates both
+origins — the browser reuses its console connection for downloads,
+the router never sees a new SNI, and the request lands on the wrong
+backend (observed live: download clicks reaching the console bridge
+and looping on an auth error). The layers:
 
-Rotation is hot-reload for both TLS terminators — the bridge reloads
-its key pair on every handshake, and the downloads oauth-proxy reloads
-in place through the same class of machinery — so renewals need no pod
-rollout.
+1. **Admission** — a CEL rule rejects `servingCertSecretName ==
+   downloadsCertSecretName`.
+2. **Carry time** — before a guest-supplied custom certificate is
+   written into the effective (mounted) secret, the operator validates
+   its SANs against *both* hostnames; a certificate that would cover
+   both endpoints is refused and never activated, so the untrusted
+   path cannot introduce an overlap in the first place.
+3. **Rotation** — the platform-path secrets can rotate into overlap
+   (two differently-named secrets acquiring the same wildcard
+   material); the operator **watches the effective certificate
+   Secrets** (reconcile triggers on their resourceVersion, the same
+   watch discipline as the Routes) and re-evaluates every effective
+   certificate against both hostnames the moment the material
+   changes. Remediation is a **mount swap**: the operator switches
+   the offending endpoint back to the platform certificate Secret and
+   rolls that pod — the terminators hot-reload whatever is mounted,
+   so a warning alone does not retract material. The exposure window
+   for a rotated-in overlap is therefore bounded by the
+   watch-triggered reconcile plus the rollout, not by a periodic
+   requeue.
+
+On GCP-HCP the platform supplies the two certificates itself;
+production platforms always set both fields, mirroring the API
+server's named-certificate pattern. For custom hostnames, a
+valid guest-supplied certificate takes precedence over both — see
+Custom hostnames. Rotation of a *valid* certificate is hot-reload for
+both TLS terminators — the bridge reloads its key pair on every
+handshake, and the downloads oauth-proxy reloads in place through
+the same class of machinery — so renewals need no pod rollout.
 
 **Certificate-reference pattern.** All HostedCluster certificate
 references in this proposal follow the same shape: optional, name-only,
@@ -559,8 +569,8 @@ flags unset, behavior is byte-identical to today.
   (Console CR clamps, `ClusterOperator/console` status,
   `OAuthClient/console`) are emitted through the config identity into
   the guest, visible to the guest admin; deployment-anchored events go
-  through the in-cluster identity on the management cluster. In dual mode the console-operator manages no
-  Routes through
+  through the in-cluster identity on the management cluster. In dual mode
+  the console-operator manages no Routes through
   its legacy controller, disables its route and health-check controllers,
   and omits owner references (the Console CR does not exist on the
   management cluster). A cross-API sync copies config-side ConfigMaps and
@@ -589,12 +599,10 @@ flags unset, behavior is byte-identical to today.
   `spec.unsupportedConfigOverrides`
   cleared, the managed `console-config` layer ignored. The
   `spec.ingress.consoleURL` / `clientDownloadsURL` fields are the
-  honored custom-hostname override: the user's value wins, and only an
-  empty or malformed value — or an override whose custom hostname lacks
-  a covering certificate — is replaced by the operator-side one (a
-  replacement counts as a clamp). Clamps surface as a `ConfigClamped`
-  condition on the guest Console CR, with clamp events emitted into the
-  guest where the guest admin sees them.
+  honored custom-hostname override (see Custom hostnames for the
+  precedence rule). Clamps surface as a `ConfigClamped` condition on
+  the guest Console CR, with clamp events emitted into the guest where
+  the guest admin sees them.
 * **Mandatory konnectivity sidecar:** the bridge's plugin, Thanos and
   Alertmanager proxy URLs are guest-administered values; without the
   socks5 tunnel they would resolve in the management cluster's DNS — an
@@ -643,20 +651,21 @@ arbitrates — it reads the Console CR through its config-side (guest)
 informers, the same read path as today, and emits the *effective*
 hostname everywhere: the Route host and the bridge's base address. (The
 serving certificate is whatever the platform pointed at; it must cover
-the effective hostname — see below.) Only an empty or malformed user value — or an override whose custom
-hostname lacks a covering certificate — is replaced by the
-operator-side one, and the replacement counts as a clamp. CPO
-never arbitrates; it follows the console-operator-created Routes.
+the effective hostname — see below.) Only an empty or malformed user
+value, or an override whose custom hostname lacks a covering
+certificate, is replaced by the operator-side one — and the
+replacement counts as a clamp. CPO never arbitrates; it follows the
+console-operator-created Routes.
 
 **DNS is the customer's; the platform hostname is the stable target.**
 Platform DNS is platform-managed — customers cannot create records in
-the platform's zone, and custom-hostname DNS is therefore entirely
-customer-side: the customer points their name at the console with a
-CNAME to the platform hostname (or an A record to the PSC endpoint on
-Private clusters). This rests on an invariant the implementation
-preserves: **the platform default hostname's DNS record remains
-published and stable regardless of any custom hostname being active** —
-it is the CNAME target for customer names.
+the platform's zone — so custom-hostname DNS is entirely customer-side:
+the customer points their name at the console with a CNAME to the
+platform hostname (or an A record to the PSC endpoint on Private
+clusters). That CNAME is what the platform-hostname retention
+mechanism exists for (see DNS and certificate management): the
+platform default hostname's record stays published and stable while a
+custom hostname is active.
 
 **The certificate comes from the guest, separately per hostname.** The
 customer provides the console certificate through the guest `Console`
@@ -673,31 +682,34 @@ precedence, in full: **validated guest certificate (per hostname) >
 `spec.console.servingCertSecretName` / `downloadsCertSecretName` (the
 platform path) > CPO-signed fallback.**
 
-**Hostname and certificate switch atomically, per endpoint.** A custom
+**Hostname and certificate switch together, per endpoint.** A custom
 hostname applies only when a covering certificate is available for it;
 otherwise the endpoint stays on the platform hostname and platform
-certificate, and the attempted override is recorded as a clamp. A
-hostname is never served with a certificate that does not cover it.
-The ordering is certificate-first, always: the operator propagates the
+certificate, and the attempted override is recorded as a clamp. The
+ordering is certificate-first, always: the operator propagates the
 covering certificate Secret, waits for the deployment rollout that
 mounts it (the existing resourceVersion-annotation pattern), and only
-then flips the Route host — never host-first. The
-HCP router is SNI passthrough and terminates nothing, so whichever
-certificate wins is served by the console pod itself. Rotation is
-hot-reload for the bridge; certificate expiry becomes a
-platform-visible outage and needs a monitoring condition. A guard
-rejects custom hostnames whose first label is platform-reserved,
-preventing a custom name from hijacking the platform routes' SNI
-matching. Unlike upstream, placement mode creates **no redirect** from
-the old `console.<domain>` to the custom name — the custom hostname
-replaces it outright.
+then flips the Route host — never host-first. The guarantee this buys:
+**the incoming hostname is never served a certificate that does not
+cover it.** The cost, accepted by design: during the rollout the
+outgoing hostname is served by a pod already mounting the new
+certificate, so it can mismatch for the rollout duration of a
+deliberate, customer-initiated switch — a transient the old name is
+about to be retired anyway. The HCP router is SNI passthrough and
+terminates nothing, so whichever certificate wins is served by the
+console pod itself; rotation of the *effective* certificate is
+hot-reload for both terminators (see DNS and certificate management),
+so certificate expiry — not switching — is the failure mode that
+becomes a platform-visible outage and needs a monitoring condition. A
+guard rejects custom hostnames whose first label is platform-reserved
+(`api.`, `oauth.`, `kas.`, …), preventing a custom name from hijacking
+the platform routes' SNI matching. Unlike upstream, placement mode
+creates **no redirect** from the old `console.<domain>` to the custom
+name — the custom hostname replaces it outright.
 
-This honors the platform's security boundary: end-users have no
-management-cluster access, and zero credential material — the OIDC
-client secret, the custom TLS private key — transits the managed
-platform (gecko/ARM/seaplane). The material does land in the HCP
-namespace next to the pods that consume it; the operator carries it
-guest→HCP directly, and no platform layer ever holds or handles it.
+The custom TLS private key rides the same security boundary as the
+OIDC client secret (see OIDC secret management): carried guest→HCP by
+the operator, zero platform involvement.
 
 **The console Route is owned by the console-operator** — and so is the
 downloads Route (see Downloads). The console-operator already watches
@@ -707,9 +719,9 @@ reconciles TLS-passthrough `console` (and `downloads`) Routes in the HCP
 namespace, host = the effective hostname (custom or derived), targeting
 the operand Services. This requires Route create/update in its
 management-side Role. The Route host changing to a custom name never
-removes the platform default hostname's DNS record — the platform
-record is preserved independently of the Route host (see the DNS
-invariant above).
+touches the platform default hostname's DNS record — retention is
+CPO's, sourced from its own hostname resolution, not from the Route
+(see DNS and certificate management).
 
 **Platform admission, router-list entries and Private DNS — CPO's
 remaining exposure duties.** The platform routers only admit and serve
@@ -717,11 +729,12 @@ Routes labeled for the hosted control plane (the `hosted-control-plane`
 label, plus `route-visibility=private` on private-only clusters), and CPO
 adds the console and downloads Routes to the HCP router's route list. CPO
 stamps the platform labels onto the console-operator-created Routes. For
-the Private DNS records, CPO reads the hostnames off the Routes
-themselves (`spec.host`) and reconciles the annotated ExternalName
-Services. The split: the console-operator owns the Route's content, CPO
-owns its labels, its router-list entry and the DNS derived from the
-Route.
+the Private DNS records, CPO reconciles the annotated ExternalName
+Services from its own hostname resolution. The split: the
+console-operator owns the Route's content, CPO owns its labels, its
+router-list entry, and the DNS records — the custom-hostname records
+follow the Route host, the platform-hostname record follows CPO's
+resolution.
 
 One customer-side step remains inherent to any hostname change: the
 OAuth redirect URI on the customer's identity provider must be
@@ -766,15 +779,18 @@ The split is decided and follows registry-operator precedent:
 The placement gate enforces the release floor on the **user release**:
 `5.1.0-ec.3`, the first release whose console bridge carries the
 off-cluster support this needs (openshift/console#17185); it is not
-backported to 5.0.x. The binding constraint is the console bridge's
-off-cluster support: older console bridge images lack the off-cluster CA
-trust (guest KAS and service-serving CAs) and the proxy management that
-PR #17185 added. The floor also keeps a console-operator image that
-understands the placement flags. One deliberate skip:
-when the console operand is overridden via image-overrides (a `console=`
-override), the floor check is skipped — the floor protects the payload
-console, not a developer-supplied image. (Semver parsing of the `ec`
-suffix needs care at PR time.) The console-operator also needs its
+backported to 5.0.x. That bridge support — the off-cluster CA trust
+(guest KAS and service-serving CAs) and the proxy management PR #17185
+added — is exactly what the floor validates, nothing more. The
+operator image needs no floor of its own: it follows the control-plane
+payload, which the platform rolls out and versions in lockstep with
+the hypershift-operator that defines `spec.console` (see Version Skew
+Strategy), so a placement request cannot exist on a control plane whose
+payload predates it. One deliberate skip: when the console operand is
+overridden via image-overrides (a `console=` override), the floor check
+is skipped — the floor protects the payload console, not a
+developer-supplied image. (Semver parsing of the `ec` suffix needs care
+at PR time.) The console-operator also needs its
 release version known to the guest's FeatureGate status at startup; the
 control-plane release and the hosted cluster's release must stay within
 supported skew, as with any control-plane component reading guest
@@ -787,31 +803,27 @@ operator owns the `downloads` Route in the HCP namespace — TLS
 passthrough, host = the effective downloads hostname (custom or derived
 `console` → `downloads`), targeting the downloads Service — and CPO
 treats it exactly like the console Route: platform labels, router
-route-list entry, and on Private clusters a DNS ExternalName Service
-learned from the Route. external-dns registers the public Route
-automatically.
+route-list entry, Private-scope DNS, public record via external-dns.
 
-**Certificate requirement.** The downloads oauth-proxy sidecar terminates
-TLS with the *downloads* certificate — its own, never the console's:
-the fixed-name guest secret when a custom hostname provides one,
-otherwise `spec.console.downloadsCertSecretName`, otherwise the
-CPO-signed `cpo-downloads-serving-cert` fallback. Sharing a certificate
-between the console and downloads hostnames is rejected by design (see
-the coalescing rule under DNS and certificate management). Certificate
-renewal is confirmed hot-reload, no operator re-roll needed: the
+**Certificate.** The downloads oauth-proxy sidecar terminates TLS with
+the *downloads* certificate — its own, never the console's, per the
+coalescing rule — following the same precedence as the console
+certificate (see Custom hostnames): the fixed-name guest secret when a
+custom hostname provides one, otherwise
+`spec.console.downloadsCertSecretName`, otherwise the CPO-signed
+`cpo-downloads-serving-cert` fallback.
+
+**Renewal is confirmed hot-reload; no operator re-roll is needed.** The
 oauth-proxy uses the k8s dynamiccertificates machinery — fsnotify on
 `tls.crt`/`tls.key` with a one-minute fallback re-read, applied per TLS
-handshake, the same mechanism kube-apiserver uses — and the certificate
-is a full volume mount (no subPath), so the kubelet's atomic symlink
-updates propagate renewals to the sidecar. Verified in the payload
-image actually in use — the release-payload oauth-proxy pinned by our
-test cluster
+handshake — and the certificate is a full volume mount (no subPath), so
+the kubelet's atomic symlink updates propagate renewals to the sidecar.
+This was verified in the payload image actually in use — the
+release-payload oauth-proxy pinned by the test cluster
 (`quay.io/openshift-release-dev/ocp-v5.0-art-dev@sha256:80739ef5e8110328a2cdd13af25febd4d89fb4995263cc25b7385418f56296e0`),
 whose running container was confirmed to execute the
-dynamiccertificates path — the standard kube-apiserver serving-cert
-machinery, long-standing in oauth-proxy. The minimum supported console
-release (5.1.0-ec.3) ships an oauth-proxy carrying the same
-mechanism.
+dynamiccertificates path — and the minimum supported console release
+(5.1.0-ec.3) ships an oauth-proxy carrying the same mechanism.
 
 Additional download extensions served from the guest data plane are the
 exception: they keep their own guest-side ingress dependency and are out
@@ -822,15 +834,16 @@ of scope here.
 The bridge keeps browser sessions in an in-memory store, so **the
 replica count must stay at 1 until shared session state lands** — the
 multi-replica open question blocks enabling two replicas, it does not
-merely complicate them. Placement mode seeds the session keys across
-replicas (rotation shape): shared keys let any replica *decrypt and
-validate the session cookie* — but the session *store* is in-memory per
-pod, so a surviving replica still cannot *resume* a session another
-replica held, and a pod restart loses its sessions, forcing those users
-to re-login. The real fix is upstream session
-resilience (openshift/console#17420) or router affinity (see Open
-Questions); HA control planes would otherwise render two replicas, so
-resolving this is a prerequisite for console HA.
+merely complicate them. Placement mode carries the session keys in the
+operand's session secret (shared by every replica that mounts it, and
+carried across rotations), which is exactly enough to *decrypt and
+validate the session cookie* on any replica — and no more: the session
+*store* is in-memory per pod, so a surviving replica still cannot
+*resume* a session another replica held, and a pod restart loses its
+sessions, forcing those users to re-login. The real fix is upstream
+session resilience (openshift/console#17420) or router affinity (see
+Open Questions); HA control planes would otherwise render two
+replicas, so resolving this is a prerequisite for console HA.
 
 ### Risks and Mitigations
 
@@ -930,7 +943,7 @@ couple the component's availability to the user release's image set.
 ## Open Questions
 
 1. **Multi-replica sessions.** Sessions live in the bridge's in-memory
-   store; placement mode seeds the session keys across replicas, but a
+   store; placement mode shares the session keys across replicas, but a
    pod restart still loses its sessions. Candidates beyond the upstream
    fix (openshift/console#17420, draft — the real one): *source-IP
    affinity* — the HCP router is HAProxy doing SNI passthrough, so
@@ -985,9 +998,10 @@ couple the component's availability to the user release's image set.
   operator mechanics and a real bridge + downloads serving, including an
   OIDC login round-trip through the tunnel.
 * **Development cluster (GCP-HCP):** a hosted cluster with
-  `spec.console.placement: control-plane`; assert component rollout, operands in the HCP namespace, guest CVO
-  omit, Route admitted and labeled, DNS record created, console reachable
-  and login working, across publishing scopes.
+  `spec.console.placement: control-plane`; assert component rollout,
+  operands in the HCP namespace, guest CVO omit, Route admitted and
+  labeled, DNS record created, console reachable and login working,
+  across publishing scopes.
 * **E2E (product CI):** hosted cluster creation with
   `spec.console.placement: control-plane`;
   upgrade of an existing guest-side-console cluster into placement (the
@@ -1067,15 +1081,17 @@ incompatible skews at "placement disabled" rather than a crash-loop.
 
 * **Control-plane release vs the hosted cluster's release:** the
   console-operator image follows the control-plane payload, the operands
-  follow the user release. The gate's user-release floor refuses
-  placement when the user release predates placement support, so an old
-  payload can never receive the placement flags. Acknowledged skew: the
-  floor validates `spec.release` (the user payload) while the
-  console-operator image comes from the control-plane payload, and no
-  API validation ties the two. The mitigation: the control-plane payload
-  is platform-controlled and version-stamped, so user-controlled skew
-  cannot disable placement safety — only the platform can move the
-  operator image, and it moves it in lockstep with its version stamp.
+  follow the user release, and no API validation ties the two payloads
+  together — the gate's floor validates `spec.release` (the user
+  payload) only. The mitigation is structural rather than validated:
+  the `spec.console` field, the `ConsolePlacement` feature gate, the
+  console-operator component and its image all arrive together in one
+  platform-controlled rollout (the hypershift-operator renders the
+  control-plane operator and the component images from its own
+  payload), so a hosted cluster cannot request placement on a control
+  plane whose payload predates it — the field and the gate simply are
+  not there yet. User-release skew beyond the floor degrades to
+  "placement disabled" with a surfaced condition, never a crash-loop.
 * **Control-plane operator rollout vs existing clusters:** an upgraded
   operator with the component but no `spec.console` anywhere is a no-op.
 * **Guest FeatureGate coupling:** the console-operator requires its
