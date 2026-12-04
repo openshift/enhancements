@@ -522,6 +522,52 @@ Describe how to
   - Namespaces deletion will not delete all objects in etcd, leading to zombie
     objects when another namespace with the same name is created.
 
+## Performance and Scale Considerations
+
+Describe any known performance or scalability implications of this enhancement.
+This section should be completed before implementation begins, especially for
+features that introduce new controllers, watchers, webhooks, or significant API
+overhead.
+
+### API Overhead
+
+Does your Enhancement introduce new API overhead? Think about:
+- Number of new watchers created per namespace/workload
+- Additional webhook invocations and their latency impact
+- Concurrency limits hit by new admission plugins
+- Etcd key pressure from new objects or status fields
+
+**Examples:**
+- Adds 1 watch per deployment to the enhancement controller-manager
+- Each CR instance triggers a mutating webhook, adding ~50ms latency
+- The new controller creates 5 watches per namespace
+
+### Resource Consumption
+
+What are the memory and CPU overheads for control-plane components?
+
+- **Control Plane:** How does this feature scale with node count? (1 vs. 500 nodes)
+- **User Workloads:** What are the per-pod resource implications?
+- **Background Jobs:** Does this enable controllers, operators, or cronjobs?
+
+Consider standalone, HCP and SNO deployments.
+
+### Scalability Testing
+
+Has load testing been performed if significant scale is expected?
+
+- **Tech Preview:** Document initial load test results or defer to follow-up
+  releases once tested.
+- **GA:** Ensure thorough load and stress testing is documented here before
+  graduation review.
+- **Scale Thresholds:** Are there known bottlenecks at specific workload counts?
+- **Version Skew Performance:** Are there regressions during n-1 -> n+1 upgrades?
+
+### CI
+
+Are there CI jobs needed to identify possible future performance and scale regressions
+of this feaiture?
+
 ## Infrastructure Needed [optional]
 
 Use this section if you need things from the project. Examples include a new
