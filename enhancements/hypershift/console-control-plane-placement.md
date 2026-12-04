@@ -392,8 +392,12 @@ disabled with a surfaced condition asking for an explicit hostname.
   2. the cloud-API domain suffixes, mirroring the sidecar's cloud-API
      list (including `.googleapis.com`, which the pre-#10441 sidecar
      base lacks);
-  3. the public OIDC issuer host, so discovery, token and JWKS
-     requests for a public identity provider dial directly.
+  3. the public OIDC issuer host, so discovery requests dial directly
+     for any public identity provider. Token and JWKS endpoints dial
+     directly when they are cloud-hosted under the cloud-API suffixes
+     or served from the issuer host itself (validated with Google);
+     for other public providers whose discovered endpoints live
+     outside those, the general case remains the open question below.
 
   A known limitation: the NO_PROXY entries cover the issuer *host* and
   the cloud-API domains. A non-Google identity provider whose discovered
@@ -423,6 +427,11 @@ Public and PublicAndPrivate consoles therefore get their record from the
 Route (the `openshift-route` source, ignoring private labels); Private
 consoles from the annotated ExternalName Service (the `service` source),
 which points the hostname at the PSC endpoint inside the customer VPC.
+When a custom hostname is active, the platform default hostname's
+record is retained: the platform Route and its DNS record are
+independent of the console Route's host, so the CNAME target survives
+the override — a stated requirement the implementation preserves (the
+platform record is maintained independently of the Route host).
 Hostnames are derived (`api` → `console`, `console` → `downloads`) or set
 explicitly. The console and downloads hostnames carry separate serving
 certificates — never a shared wildcard (see below).
@@ -581,7 +590,8 @@ flags unset, behavior is byte-identical to today.
   cleared, the managed `console-config` layer ignored. The
   `spec.ingress.consoleURL` / `clientDownloadsURL` fields are the
   honored custom-hostname override: the user's value wins, and only an
-  empty or malformed value is replaced by the operator-side one (a
+  empty or malformed value — or an override whose custom hostname lacks
+  a covering certificate — is replaced by the operator-side one (a
   replacement counts as a clamp). Clamps surface as a `ConfigClamped`
   condition on the guest Console CR, with clamp events emitted into the
   guest where the guest admin sees them.
@@ -633,8 +643,9 @@ arbitrates — it reads the Console CR through its config-side (guest)
 informers, the same read path as today, and emits the *effective*
 hostname everywhere: the Route host and the bridge's base address. (The
 serving certificate is whatever the platform pointed at; it must cover
-the effective hostname — see below.) Only an empty or malformed user value is replaced
-by the operator-side one, and the replacement counts as a clamp. CPO
+the effective hostname — see below.) Only an empty or malformed user value — or an override whose custom
+hostname lacks a covering certificate — is replaced by the
+operator-side one, and the replacement counts as a clamp. CPO
 never arbitrates; it follows the console-operator-created Routes.
 
 **DNS is the customer's; the platform hostname is the stable target.**
@@ -695,7 +706,10 @@ hostnames is natural to it: it creates and continuously
 reconciles TLS-passthrough `console` (and `downloads`) Routes in the HCP
 namespace, host = the effective hostname (custom or derived), targeting
 the operand Services. This requires Route create/update in its
-management-side Role.
+management-side Role. The Route host changing to a custom name never
+removes the platform default hostname's DNS record — the platform
+record is preserved independently of the Route host (see the DNS
+invariant above).
 
 **Platform admission, router-list entries and Private DNS — CPO's
 remaining exposure duties.** The platform routers only admit and serve
@@ -753,8 +767,10 @@ The placement gate enforces the release floor on the **user release**:
 `5.1.0-ec.3`, the first release whose console bridge carries the
 off-cluster support this needs (openshift/console#17185); it is not
 backported to 5.0.x. The binding constraint is the console bridge's
-off-cluster support; the floor also guarantees the console-operator
-image understands the placement flags. One deliberate skip:
+off-cluster support: older console bridge images lack the off-cluster CA
+trust (guest KAS and service-serving CAs) and the proxy management that
+PR #17185 added. The floor also keeps a console-operator image that
+understands the placement flags. One deliberate skip:
 when the console operand is overridden via image-overrides (a `console=`
 override), the floor check is skipped — the floor protects the payload
 console, not a developer-supplied image. (Semver parsing of the `ec`
@@ -793,7 +809,9 @@ test cluster
 (`quay.io/openshift-release-dev/ocp-v5.0-art-dev@sha256:80739ef5e8110328a2cdd13af25febd4d89fb4995263cc25b7385418f56296e0`),
 whose running container was confirmed to execute the
 dynamiccertificates path — the standard kube-apiserver serving-cert
-machinery, long-standing in oauth-proxy.
+machinery, long-standing in oauth-proxy. The minimum supported console
+release (5.1.0-ec.3) ships an oauth-proxy carrying the same
+mechanism.
 
 Additional download extensions served from the guest data plane are the
 exception: they keep their own guest-side ingress dependency and are out
@@ -804,10 +822,12 @@ of scope here.
 The bridge keeps browser sessions in an in-memory store, so **the
 replica count must stay at 1 until shared session state lands** — the
 multi-replica open question blocks enabling two replicas, it does not
-merely complicate them. Placement mode seeds the session keys (rotation
-shape) so a surviving replica can validate a session after another
-replica's key rotation, and a pod restart still loses the sessions it
-held, forcing those users to re-login. The real fix is upstream session
+merely complicate them. Placement mode seeds the session keys across
+replicas (rotation shape): shared keys let any replica *decrypt and
+validate the session cookie* — but the session *store* is in-memory per
+pod, so a surviving replica still cannot *resume* a session another
+replica held, and a pod restart loses its sessions, forcing those users
+to re-login. The real fix is upstream session
 resilience (openshift/console#17420) or router affinity (see Open
 Questions); HA control planes would otherwise render two replicas, so
 resolving this is a prerequisite for console HA.
