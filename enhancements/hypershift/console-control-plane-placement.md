@@ -28,7 +28,8 @@ see-also:
 Run the web console, CLI downloads and console-operator in the hosted
 control plane (HCP) namespace. The console uses the platform router and
 works without guest workers or guest ingress. The guest remains the source
-of console configuration and status. Placement is opt-in on GCP hosted clusters.
+of console configuration and status. Placement is opt-in. GCP is the first
+platform to enable it.
 
 ## Motivation
 
@@ -56,8 +57,7 @@ console certificate in its own DNS zone.
 
 ### Non-Goals
 
-* Changing the standalone console or supporting non-GCP hosted clusters in
-  the first iteration.
+* Changing the standalone console.
 * Sharing one console across hosted clusters.
 * Automating client registration with an external identity provider.
 
@@ -70,11 +70,15 @@ management API. The console and downloads terminate TLS in their own pods.
 
 ### The placement gate
 
-Guest placement is the default. To opt in, the hosted cluster must run on GCP,
-enable the `Console` capability and set `spec.console.placement: control-plane`.
+Guest placement is the default. To opt in, enable the `Console` capability
+and set `spec.console.placement: control-plane` on a supported platform.
 The HyperShift operator and CPO must have the `ConsolePlacement` feature gate
 enabled through `TechPreviewNoUpgrade`. The user release must satisfy the
 [release floor](#version-skew-strategy).
+
+Platform enablement is one input to the placement gate. The initial check
+enables GCP. Each additional platform extends that check after providing
+the required hostname, exposure and egress paths.
 
 Placement also requires distinct platform hostnames for the console and
 downloads. If the console hostname is unset, placement waits for the API
@@ -86,6 +90,20 @@ CPO uses the same placement result for the component, guest payload changes
 and exposure. A refused request leaves guest placement in effect. Check
 `ValidConsoleConfiguration` on the HostedCluster or HostedControlPlane for the
 reason.
+
+#### Enabling an additional platform
+
+* Resolve the platform hostnames for the console and downloads in CPO.
+* Admit both Routes to the shared SNI router for public access. Reuse the
+  common ExternalName Services and external-dns filter described under
+  [Router and DNS](#router-and-dns).
+* For private access, publish the resolved platform hostnames from the
+  platform's private-link controller. AWS and Azure already use ExternalName
+  Services for private endpoint DNS.
+* List the platform's `NO_PROXY` entries. Include the guest API server
+  host, the configured issuer host and the relevant cloud API domain suffixes.
+* Use the common control-plane payload and HCP Role rendering for
+  console-operator.
 
 ### Workflow Description
 
@@ -173,30 +191,45 @@ marks a customer-owned hostname. The external-dns selector
 `hypershift.openshift.io/route-visibility notin (private,custom)` excludes
 both private Routes and Routes with customer-owned names.
 
-Console-operator owns `spec.host` in both GCP access modes. A new custom
+Console-operator owns `spec.host` across access modes. A new custom
 hostname waits for the [certificate-bearing rollout](#custom-hostnames).
 The access mode determines the single writer of the visibility label.
 
-* **Private.** Traffic reaches the HCP router through the PSC endpoint in
-  the customer VPC and the private load balancer. CPO owns the visibility
-  label and sets `private` for both platform and customer hostnames.
-  This excludes the whole Route from external-dns. The PSC ExternalName
-  Service for each endpoint publishes only the platform hostname.
-* **PublicAndPrivate.** The console endpoints use the public router and
-  public DNS, as do API and OAuth. Console-operator owns the visibility
-  label. It sets `custom` for a customer hostname and clears the label for
-  a platform hostname. It updates the label and `spec.host` in one Route
-  write. CPO reads the label. When it is `custom`, CPO reconciles the annotated
+* **Private-only (`Private` on GCP).** CPO owns the visibility label and sets
+  `private` for both platform and customer hostnames. This excludes the
+  whole Route from external-dns. The private-link ExternalName Service for
+  each endpoint publishes only the platform hostname. On GCP, traffic passes
+  through the customer VPC's PSC endpoint and the private load balancer.
+* **Public access (`PublicAndPrivate` on GCP).** The console endpoints use
+  the public router and public DNS. Console-operator owns the visibility
+  label. It sets `custom` and the customer `spec.host` in one Route update.
+  While `custom` is present, CPO reconciles the annotated
   `console-platform-external` or `downloads-platform-external` ExternalName
-  Service for the platform hostname. When `custom` clears, the Route publishes
-  the platform hostname again and CPO deletes the corresponding Service. Both
-  sources publish the same CNAME to the admitting router's canonical hostname.
+  Service for the platform hostname. Once `custom` clears, the Route publishes
+  the platform hostname again and CPO deletes the Service. Both sources
+  publish the same CNAME to the admitting router's canonical hostname.
 
-The platform must publish only the platform hostnames, resolved from
-`spec.console` and the API endpoint. Each platform record remains the
-stable CNAME target when its Route switches to a custom hostname. The
+When the Route gains `custom`, the platform hostname can lose its DNS source
+for a few seconds before CPO creates the Service. An external-dns sync in
+that interval can delete the platform record under the `sync` policy. The
+next sync restores it once the Service exists. The proposal accepts this
+one-time gap when activating a custom hostname.
+
+To revert a public Route, console-operator restores the platform `spec.host`
+immediately and holds `custom`. The router status writer reconciles the
+admitted hostname. An eligible ingress has `RouteAdmitted=True`, a canonical
+router hostname and a nonempty host. Console-operator waits for at least one
+eligible ingress. It clears `custom` when every eligible `status.ingress[].host`
+reports the platform hostname. If admission stalls, the label keeps the
+customer hostname out of external-dns and the Service keeps publishing.
+
+The platform publishes only hostnames resolved from `spec.console` and the
+API endpoint. The platform hostname remains the stable CNAME target. The
 customer owns the custom DNS record and points it to that target. On
-Private clusters the customer can also use an A record to the PSC endpoint.
+GCP `Private` clusters, the customer can also use an A record to the PSC endpoint.
+
+Switching between private-only and public access is unsupported while
+console placement is active.
 
 #### Custom hostnames
 
@@ -227,17 +260,21 @@ configuration uses a guest-chosen `servingCertKeyPairSecret` in Ingress
 · [Console Secret lookup](https://github.com/openshift/console-operator/blob/cba57d576b94774eb07247cbedec8f8d1f16147f/pkg/console/controllers/route/controller.go#L278-L286)
 · [Ingress custom Route configuration](https://github.com/openshift/enhancements/blob/f1b4e4c93079a4b6950e9f59b9a1db6e3860d5c8/enhancements/ingress/custom-route-configuration.md#L105-L113)
 
-Console-operator stages each certificate in the HCP namespace and checks
-for overlap before copying it to the workload Secret. An invalid override,
-or one without a covering certificate, leaves the platform hostname and
-certificate in use. Console-operator reports the override through
+Console-operator stages each certificate in the HCP namespace. Before copying
+it to the workload Secret, the operator checks the key pair and overlapping
+hostname coverage. The two endpoints must resolve to distinct hostnames.
+An invalid override or one without a covering certificate leaves the platform
+hostname and certificate in use. Console-operator reports the override through
 `ConfigClamped`.
 
-The Route uses the platform hostname until the Deployment rolls out the
-certificate for a new custom hostname. A fallback restores the platform
-Route host immediately. Temporary TLS failures on the outgoing name are
-accepted during a deliberate switch. The customer updates the identity
-provider's redirect URI for a console hostname change.
+The Deployment's current template must mount the selected certificate Secret.
+The Route waits for an available replica of that template before claiming a
+new custom hostname. Changing the mounted Secret name changes the template.
+Fallback restores the Route's platform host and follows the
+[DNS admission check](#router-and-dns) on public clusters.
+Temporary TLS failures on the outgoing name are accepted during a deliberate
+switch. The customer updates the identity provider's redirect URI for a
+console hostname change.
 
 #### Serving certificates and rotation
 
@@ -259,10 +296,10 @@ The protection has three layers.
    follow activation because the terminators reload the mounted Secret
    independently. The operator takes no automatic remediation action.
 
-Valid in-place renewals need no pod rollout. The bridge reads its key
-pair on each handshake. The downloads oauth-proxy watches the mounted files
-through Kubernetes `dynamiccertificates` and retries a failed watch every
-minute. The full volume mount lets kubelet updates reach the proxy.
+Renewal within the same Secret takes effect without a pod rollout. The bridge
+reads its key pair on each handshake. The downloads oauth-proxy watches the
+mounted files through Kubernetes `dynamiccertificates` and retries a failed
+watch every minute. The full volume mount lets kubelet updates reach the proxy.
 
 The downloads TLS proxy uses the only supported provider, `-provider=openshift`,
 and bypasses authentication on every path. The `oauth-serving-cert` informer can
@@ -301,14 +338,15 @@ provider. The hosted-cluster config operator (HCCO) mirrors the authentication
 configuration and keeps the guest Secret as the credential source.
 Console-operator writes `Authentication.status.oidcClients` for that
 registration, and assembles the bridge runtime Secret from the guest value.
-The console can serve without login while registration is incomplete.
+Console-operator renders authentication as disabled until a usable client
+credential exists, so the bridge can start while registration is incomplete.
 Client secret changes roll the bridge through a Secret version annotation.
 
 #### Console egress
 
 CPO renders the guest API endpoint and the full user authentication issuer URL
 into the `console-scheduling` ConfigMap. The top-level `oidcIssuerURL` comes
-from `HostedControlPlane.spec.configuration.authentication.oidcProviders[0].issuer.url`.
+from `HostedControlPlane.spec.configuration.authentication.oidcProviders[0].issuer.issuerURL`.
 HyperShift copies this configuration from the HostedCluster. CPO omits the
 issuer field when no provider is configured. The same configuration supplies
 the guest API server and the Authentication resource mirrored by HCCO.
@@ -352,11 +390,20 @@ Ingress `componentRoutes` and legacy Route settings other than the custom
 certificate reference. It ignores the managed `console-config` layer.
 Clamps surface as a guest `ConfigClamped` condition and event.
 
+Console-operator creates copies of guest logos, OIDC CA bundles and
+certificates at unused names. It marks them with
+`console.operator.openshift.io/managed-copy: "true"`. An unmarked destination
+with identical content gains only the annotation. The operator refuses the
+copy if the unmarked destination differs. Subsequent updates and deletes
+require the ownership mark.
+
 Deployment-side Secret informers select fixed names, with ordinary
 namespace informers for other kinds. The HCP Role grants
 namespace-wide Secret reads and creation. It scopes Secret updates,
 patches and deletes to managed names, including the four fixed staged
-and effective custom certificate Secret names.
+and effective custom certificate Secret names. It grants ReplicaSet reads
+for the rollout gate and `routes/custom-host` writes for native OpenShift
+Route admission.
 
 #### Sessions
 
@@ -367,6 +414,11 @@ refresh-token cookie.
 The mounted keys let the bridge decode cookies. Server-side state stays
 with its pod. Placement seeds missing previous keys from the current keys.
 Session recovery depends on the cookie and key material after a rollout.
+
+A rolling update can create a surge pod even with one desired replica.
+Requests can reach either pod while both are serving. The proposal accepts
+transient session loss during that overlap until shared session state is
+available. [Related refresh-token work](https://github.com/openshift/console/pull/17420)
 
 ### Risks and Mitigations
 
@@ -392,6 +444,9 @@ Session recovery depends on the cookie and key material after a rollout.
   selection across CPO and console-operator.
 * **Deploy the bridge directly from CPO.** CPO would have to replicate
   console configuration, login registration and status logic.
+* **Keep a permanent ExternalName Service for each public platform record.**
+  This adds permanent DNS configuration to avoid a brief gap during a rare
+  transition. The proposal uses a Service while the Route carries `custom`.
 
 ## Open Questions
 
@@ -409,22 +464,27 @@ Session recovery depends on the cookie and key material after a rollout.
   overrides, hostname derivation, collision rejection and the PKI-disabled path.
 * Verify guest payload omit and cleanup, HCP operand cleanup, Route
   ownership and rollback.
-* Test DNS in both GCP access modes. Verify that Private Routes retain
-  `private` during a hostname switch. Verify that PublicAndPrivate Routes
-  update `spec.host` and the visibility label together. Check that external-dns
-  retains the platform record and excludes the custom hostname during the switch.
+* Test DNS in both access modes for the initial GCP rollout. Verify that
+  Private Routes retain `private` during a hostname switch. On PublicAndPrivate,
+  verify atomic forward changes and platform record recovery after the DNS
+  sync. On reversion, hold `custom` until admitted status reports the platform
+  hostname. Verify external-dns excludes the customer hostname throughout both
+  transitions.
 * Test per-endpoint TLS selection, missing or noncovering certificates,
   domain clamps, certificate-first switching and overlap detection after
   platform rotation. Verify in-place renewal at both terminators.
-* Test login on a zero-worker cluster, issuer mismatch, guest credential
-  carry, direct cloud API requests and access to guest service backends.
-  Verify launch with one console replica on an HA control plane.
+* Test login on a zero-worker cluster, including missing client credentials
+  and an issuer mismatch. Verify guest credential carry, direct cloud API
+  requests and access to guest service backends. Verify one desired console
+  replica on an HA control plane.
+* Test collisions with unowned copy destinations. Verify opt-out preserves
+  unowned objects and removes owned certificate copies.
 
 ## Graduation Criteria
 
 ### Dev Preview -> Tech Preview
 
-* Verify console and downloads on Private and PublicAndPrivate GCP clusters.
+* Verify console and downloads in both access modes for the initial GCP rollout.
 * Demonstrate login and status reporting on a zero-worker cluster.
 * Document placement, certificates and the custom hostname workflow.
 
@@ -448,13 +508,23 @@ the control-plane payload roll out independently. Verify external-dns uses
 the updated selector before the payload rollout. The older `!=private`
 selector leaves Routes labeled `custom` eligible for publication.
 
+A CPO that reads `custom` requires an operator that writes it. For clusters
+already running preview placement, opt out and wait for cleanup before
+upgrading the [compatible pair](#version-skew-strategy). Cleanup removes
+public Routes that carry a legacy `private` label. Opt back in after both
+components are upgraded. Console-operator adopts matching unmarked certificate
+Secrets from older previews by adding the ownership mark. A conflicting Secret
+triggers a clamp. The platform owner removes a conflicting leftover Secret
+after verifying that it is a copy from the older preview.
+
 Clusters keep guest placement until they opt in. During opt-in, guest CVO
 cleanup and control-plane operand rollout can overlap, causing temporary
 console unavailability. The transition changes no guest configuration schema.
 
 Set `spec.console.placement: guest` or clear `spec.console` to roll back.
-CPO removes the control-plane operator and its operands. Guest CVO restores
-the guest console-operator at its next payload reconciliation if the
+CPO removes the control-plane operator and its operands. Cleanup of carried
+and component-managed certificates checks Secret ownership. Guest CVO
+restores the guest console-operator at its next payload reconciliation if the
 `Console` capability is still enabled. The guest console needs worker nodes
 and its usual guest ingress.
 
@@ -469,6 +539,12 @@ The placement gate checks the user release against `5.1.0-ec.3`, which
 supplies the bridge's off-cluster CA and proxy support. An explicitly
 overridden console operand image skips this check.
 [Bridge changes](https://github.com/openshift/console/pull/17185)
+
+Placement also requires a tested CPO and control-plane payload pair. The
+payload's console-operator must support the placement flags, scheduling
+template and Route visibility contract emitted by that CPO. The platform
+validates the pair before opting in. The placement gate's version check
+covers the user payload's bridge.
 
 ## Operational Aspects of API Extensions
 
