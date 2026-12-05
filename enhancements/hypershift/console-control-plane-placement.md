@@ -12,7 +12,7 @@ api-approvers: # spec.console is a HostedCluster/HostedControlPlane CRD change (
   - deads2k
   - sjenning
 creation-date: 2026-12-02
-last-updated: 2026-12-04
+last-updated: 2026-12-05
 status: provisional
 tracking-link: # link to the tracking ticket (for example, Jira Feature or Epic ticket) that corresponds to this enhancement
   - https://issues.redhat.com/browse/GCP-1352
@@ -159,9 +159,6 @@ The proposal leaves OKE packaging as it is.
 
 ### Implementation Details/Notes/Constraints
 
-The prototype still needs the DNS, custom hostname and TLS safeguards,
-issuer sourcing and replica limit specified below.
-
 #### Router and DNS
 
 Console-operator owns the `console` and `downloads` TLS passthrough Routes.
@@ -178,16 +175,22 @@ GCP supports two endpoint access modes.
   excluded from external-dns. The ExternalName Service for each endpoint
   carries only the platform hostname in its external-dns annotation.
 * **PublicAndPrivate.** The console endpoints use the public router and
-  public DNS, as do API and OAuth. Publish the platform hostname through an
-  external-dns annotation or an independent publishing object. Exclude a
-  Route serving a custom hostname from the external-dns Route source while
-  keeping it admitted to the router.
+  public DNS, as do API and OAuth. The Route publishes the platform
+  hostname by default. When a custom hostname is active, CPO excludes the
+  Route from external-dns and publishes the platform hostname through an
+  annotated ExternalName Service targeting the admitting router. The Route
+  remains admitted for traffic.
 
-The platform publishes only the platform hostnames, resolved from
+The platform must publish only the platform hostnames, resolved from
 `spec.console` and the API endpoint. Each platform record remains the
 stable CNAME target when its Route switches to a custom hostname. The
 customer owns the custom DNS record and points it to that target. On
 Private clusters the customer can also use an A record to the PSC endpoint.
+
+On the public path, the operator updates the Route hostname before CPO
+applies the DNS exclusion and reconciles the ExternalName Service. During
+that interval, external-dns can see the custom Route or miss the platform
+hostname. This window still needs to close.
 
 #### Custom hostnames
 
@@ -196,26 +199,39 @@ The guest Console resource supplies optional overrides in
 override takes precedence for that endpoint. Console-operator uses the
 effective URL for the Route and the corresponding console configuration.
 
-Custom hostnames must be outside the platform base domain derived from the
-API hostname. If the API endpoint is `api.example.com`, the platform reserves
-`example.com` and its subdomains. Console-operator clamps an in-domain
-override to the platform default. The router's existing collision check
-remains a backstop for platform-owned SNI hosts.
+Custom hostnames must be outside the platform base domain. Console-operator
+derives it from the guest Infrastructure resource's `status.apiServerURL`.
+For `api.example.com`, the platform reserves `example.com` and its subdomains.
+The operator clamps in-domain overrides to the platform values when reading
+the guest Console resource. It reports `ConfigClamped` and an event. The Route
+controller's reserved-first-label check and the router's SNI collision check
+remain backstops.
 
-The console certificate comes from the guest Secret named by
-`spec.route.secret`. Downloads uses a separate, fixed-name guest Secret.
-Console-operator validates the certificate for each proposed hostname
-before carrying it into the corresponding mounted HCP Secret. An invalid
-override, or one without a valid certificate covering it, leaves both
-the platform hostname and certificate in use. Console-operator reports
-the override through `ConfigClamped`.
+Create a separate `kubernetes.io/tls` Secret for each custom hostname.
 
-For a hostname change, console-operator first mounts the covering
-certificate and waits for the corresponding Deployment rollout. It
-then updates the Route to the incoming hostname. The outgoing name can
-receive a mismatched certificate during the switch. This window is
-accepted for a deliberate hostname change. The customer updates the
-identity provider's redirect URI for a console hostname change.
+| Endpoint | Guest Secret | Guest namespace |
+| --- | --- | --- |
+| Console | Name referenced by Console `spec.route.secret` | `openshift-config` |
+| Downloads | `console-downloads-custom-cert` | `openshift-config` |
+
+The console source follows the standard console Route. Standard downloads
+configuration uses a guest-chosen `servingCertKeyPairSecret` in Ingress
+`spec.componentRoutes`. Placement uses a fixed name in the same namespace.
+[Console Route configuration](https://github.com/openshift/console-operator/blob/cba57d576b94774eb07247cbedec8f8d1f16147f/pkg/console/subresource/route/route.go#L96-L104)
+· [Console Secret lookup](https://github.com/openshift/console-operator/blob/cba57d576b94774eb07247cbedec8f8d1f16147f/pkg/console/controllers/route/controller.go#L278-L286)
+· [Ingress custom Route configuration](https://github.com/openshift/enhancements/blob/f1b4e4c93079a4b6950e9f59b9a1db6e3860d5c8/enhancements/ingress/custom-route-configuration.md#L105-L113)
+
+Console-operator stages each certificate in the HCP namespace and checks
+for overlap before copying it to the workload Secret. An invalid override,
+or one without a covering certificate, leaves the platform hostname and
+certificate in use. Console-operator reports the override through
+`ConfigClamped`.
+
+The Route uses the platform hostname until the Deployment rolls out the
+certificate for a new custom hostname. A fallback restores the platform
+Route host immediately. Temporary TLS failures on the outgoing name are
+accepted during a deliberate switch. The customer updates the identity
+provider's redirect URI for a console hostname change.
 
 #### Serving certificates and rotation
 
@@ -241,6 +257,12 @@ Valid in-place renewals need no pod rollout. The bridge reads its key
 pair on each handshake. The downloads oauth-proxy watches the mounted files
 through Kubernetes `dynamiccertificates` and retries a failed watch every
 minute. The full volume mount lets kubelet updates reach the proxy.
+
+The downloads TLS proxy uses the only supported provider, `-provider=openshift`,
+and bypasses authentication on every path. The `oauth-serving-cert` informer can
+log periodic HTTP 403 errors when it lacks access. TLS serving continues.
+[Provider selection](https://github.com/openshift/oauth-proxy/blob/2c9e613ae807baecb5bbeeb47b567b2e6c47a088/main.go#L149-L155)
+· [Informer setup](https://github.com/openshift/oauth-proxy/blob/2c9e613ae807baecb5bbeeb47b567b2e6c47a088/providers/openshift/provider.go#L333-L355)
 
 The GCP test cluster logged execution of that reload path with the pinned
 oauth-proxy image
@@ -278,18 +300,20 @@ Client secret changes roll the bridge through a Secret version annotation.
 
 #### Console egress
 
-CPO renders the guest API endpoint and user-auth issuer host into the
-`console-scheduling` ConfigMap. The issuer comes from HostedCluster
-authentication configuration, which also configures the guest API server
-and supplies the Authentication resource mirrored by HCCO. The separate
-`HostedControlPlane.spec.issuerURL` is the service-account token issuer.
+CPO renders the guest API endpoint and the full user authentication issuer URL
+into the `console-scheduling` ConfigMap. The top-level `oidcIssuerURL` comes
+from `HostedControlPlane.spec.configuration.authentication.oidcProviders[0].issuer.url`.
+HyperShift copies this configuration from the HostedCluster. CPO omits the
+issuer field when no provider is configured. The same configuration supplies
+the guest API server and the Authentication resource mirrored by HCCO.
+`HostedControlPlane.spec.issuerURL` is the separate service-account token issuer.
 
 Console-operator sets `NO_PROXY` for the guest API endpoint, the platform-configured
-user-auth issuer host, cloud API suffixes such as `.googleapis.com` and loopback.
-The issuer entry comes from the scheduling template. Changes to the guest
-Authentication resource cannot add a bypass. A guest issuer mismatch is
-reported and sign-in fails. Requests to hosts outside the direct set use
-the konnectivity SOCKS5 tunnel.
+user authentication issuer host, cloud API suffixes such as `googleapis.com`
+and loopback. A missing or unusable template URL leaves the issuer entry unset.
+Guest Authentication edits cannot add a bypass. An issuer mismatch can break
+sign-in. Requests to hosts outside the direct set use the konnectivity SOCKS5
+tunnel.
 
 Token and JWKS requests also dial directly when their hosts are already
 in that set. Discovery can return endpoints on other domains. Those
@@ -325,14 +349,15 @@ Clamps surface as a guest `ConfigClamped` condition and event.
 Deployment-side Secret informers select fixed names, with ordinary
 namespace informers for other kinds. The HCP Role still grants
 namespace-wide Secret reads and creation. It scopes Secret updates,
-patches and deletes to managed names. Custom certificate carry needs write
-access to its fixed destination Secrets.
+patches and deletes to managed names. The HCP Role still needs these
+permissions for the staged and effective custom certificate Secrets.
 
 #### Sessions
 
-Set the operand scheduling template to one replica until the bridge has
-shared session state. The pod-local store loses its entries when the pod
-exits. Some sessions can recover using an encrypted refresh-token cookie.
+CPO pins the operand scheduling template to one replica on all control
+planes until the bridge has shared session state. The pod-local store loses
+its entries when the pod exits. Some sessions can recover using an encrypted
+refresh-token cookie.
 The mounted keys let the bridge decode cookies. Server-side state stays
 with its pod. Placement seeds missing previous keys from the current keys.
 Session recovery depends on the cookie and key material after a rollout.
@@ -379,8 +404,8 @@ Session recovery depends on the cookie and key material after a rollout.
 * Verify guest payload omit and cleanup, HCP operand cleanup, Route
   ownership and rollback.
 * Test each publishing scope on GCP. Keep each platform DNS record
-  through a custom hostname switch and assert absence of platform-published
-  custom records.
+  through a custom hostname switch. Verify the platform never publishes the
+  custom record during the switch.
 * Test per-endpoint TLS selection, missing or noncovering certificates,
   domain clamps, certificate-first switching and overlap detection after
   platform rotation. Verify in-place renewal at both terminators.
