@@ -163,10 +163,20 @@ The proposal leaves OKE packaging as it is.
 
 Console-operator owns the `console` and `downloads` TLS passthrough Routes.
 Each Route uses the effective hostname and targets its operand Service on
-port 8443. CPO applies the platform labels and adds the Routes to the
+port 8443. CPO labels the Routes for router admission and adds them to the
 router's route list. The router selects the backend by SNI and forwards
 TLS to the pod. The existing router NetworkPolicy admits operands labeled
 `hypershift.openshift.io/request-serving-component: "true"`.
+
+The proposed value `custom` on `hypershift.openshift.io/route-visibility`
+marks a customer-owned hostname. The external-dns selector
+`hypershift.openshift.io/route-visibility notin (private,custom)` excludes
+both private Routes and Routes with customer-owned names.
+
+Console-operator owns `spec.host` and the visibility label on both operand
+Routes. It sets or clears `custom` in the same Route update as the hostname
+change. A new custom host still waits for the
+[certificate-bearing rollout](#custom-hostnames).
 
 GCP supports two endpoint access modes.
 
@@ -175,22 +185,18 @@ GCP supports two endpoint access modes.
   excluded from external-dns. The ExternalName Service for each endpoint
   carries only the platform hostname in its external-dns annotation.
 * **PublicAndPrivate.** The console endpoints use the public router and
-  public DNS, as do API and OAuth. The Route publishes the platform
-  hostname by default. When a custom hostname is active, CPO excludes the
-  Route from external-dns and publishes the platform hostname through an
-  annotated ExternalName Service targeting the admitting router. The Route
-  remains admitted for traffic.
+  public DNS, as do API and OAuth. CPO reads the visibility label on each
+  Route. When it is `custom`, CPO reconciles the annotated
+  `console-platform-external` or `downloads-platform-external` ExternalName
+  Service for the platform hostname. When `custom` clears, the Route publishes
+  the platform hostname again and CPO deletes the corresponding Service. Both
+  sources publish the same CNAME to the admitting router's canonical hostname.
 
 The platform must publish only the platform hostnames, resolved from
 `spec.console` and the API endpoint. Each platform record remains the
 stable CNAME target when its Route switches to a custom hostname. The
 customer owns the custom DNS record and points it to that target. On
 Private clusters the customer can also use an A record to the PSC endpoint.
-
-On the public path, the operator updates the Route hostname before CPO
-applies the DNS exclusion and reconciles the ExternalName Service. During
-that interval, external-dns can see the custom Route or miss the platform
-hostname. This window still needs to close.
 
 #### Custom hostnames
 
@@ -347,10 +353,10 @@ certificate reference. It ignores the managed `console-config` layer.
 Clamps surface as a guest `ConfigClamped` condition and event.
 
 Deployment-side Secret informers select fixed names, with ordinary
-namespace informers for other kinds. The HCP Role still grants
+namespace informers for other kinds. The HCP Role grants
 namespace-wide Secret reads and creation. It scopes Secret updates,
-patches and deletes to managed names. The HCP Role still needs these
-permissions for the staged and effective custom certificate Secrets.
+patches and deletes to managed names, including the four fixed staged
+and effective custom certificate Secret names.
 
 #### Sessions
 
@@ -403,9 +409,9 @@ Session recovery depends on the cookie and key material after a rollout.
   overrides, hostname derivation, collision rejection and the PKI-disabled path.
 * Verify guest payload omit and cleanup, HCP operand cleanup, Route
   ownership and rollback.
-* Test each publishing scope on GCP. Keep each platform DNS record
-  through a custom hostname switch. Verify the platform never publishes the
-  custom record during the switch.
+* Test DNS in both GCP publishing scopes. Verify that each hostname and its
+  visibility label change in one Route update. Verify external-dns retains
+  the platform record and excludes the custom hostname during the switch.
 * Test per-endpoint TLS selection, missing or noncovering certificates,
   domain clamps, certificate-first switching and overlap detection after
   platform rotation. Verify in-place renewal at both terminators.
