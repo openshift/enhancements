@@ -173,20 +173,20 @@ marks a customer-owned hostname. The external-dns selector
 `hypershift.openshift.io/route-visibility notin (private,custom)` excludes
 both private Routes and Routes with customer-owned names.
 
-Console-operator owns `spec.host` and the visibility label on both operand
-Routes. It sets or clears `custom` in the same Route update as the hostname
-change. A new custom host still waits for the
-[certificate-bearing rollout](#custom-hostnames).
-
-GCP supports two endpoint access modes.
+Console-operator owns `spec.host` in both GCP access modes. A new custom
+hostname waits for the [certificate-bearing rollout](#custom-hostnames).
+The access mode determines the single writer of the visibility label.
 
 * **Private.** Traffic reaches the HCP router through the PSC endpoint in
-  the customer VPC and the private load balancer. Private Routes are
-  excluded from external-dns. The ExternalName Service for each endpoint
-  carries only the platform hostname in its external-dns annotation.
+  the customer VPC and the private load balancer. CPO owns the visibility
+  label and sets `private` for both platform and customer hostnames.
+  This excludes the whole Route from external-dns. The PSC ExternalName
+  Service for each endpoint publishes only the platform hostname.
 * **PublicAndPrivate.** The console endpoints use the public router and
-  public DNS, as do API and OAuth. CPO reads the visibility label on each
-  Route. When it is `custom`, CPO reconciles the annotated
+  public DNS, as do API and OAuth. Console-operator owns the visibility
+  label. It sets `custom` for a customer hostname and clears the label for
+  a platform hostname. It updates the label and `spec.host` in one Route
+  write. CPO reads the label. When it is `custom`, CPO reconciles the annotated
   `console-platform-external` or `downloads-platform-external` ExternalName
   Service for the platform hostname. When `custom` clears, the Route publishes
   the platform hostname again and CPO deletes the corresponding Service. Both
@@ -409,9 +409,10 @@ Session recovery depends on the cookie and key material after a rollout.
   overrides, hostname derivation, collision rejection and the PKI-disabled path.
 * Verify guest payload omit and cleanup, HCP operand cleanup, Route
   ownership and rollback.
-* Test DNS in both GCP publishing scopes. Verify that each hostname and its
-  visibility label change in one Route update. Verify external-dns retains
-  the platform record and excludes the custom hostname during the switch.
+* Test DNS in both GCP access modes. Verify that Private Routes retain
+  `private` during a hostname switch. Verify that PublicAndPrivate Routes
+  update `spec.host` and the visibility label together. Check that external-dns
+  retains the platform record and excludes the custom hostname during the switch.
 * Test per-endpoint TLS selection, missing or noncovering certificates,
   domain clamps, certificate-first switching and overlap detection after
   platform rotation. Verify in-place renewal at both terminators.
@@ -439,6 +440,13 @@ Session recovery depends on the cookie and key material after a rollout.
 If placement is withdrawn, follow the rollback procedure below.
 
 ## Upgrade / Downgrade Strategy
+
+Deploy the HyperShift operator build with the `notin (private,custom)`
+external-dns selector before deploying any control-plane payload whose
+console-operator writes `custom`. The HyperShift operator installation and
+the control-plane payload roll out independently. Verify external-dns uses
+the updated selector before the payload rollout. The older `!=private`
+selector leaves Routes labeled `custom` eligible for publication.
 
 Clusters keep guest placement until they opt in. During opt-in, guest CVO
 cleanup and control-plane operand rollout can overlap, causing temporary
