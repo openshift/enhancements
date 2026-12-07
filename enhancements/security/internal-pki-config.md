@@ -1624,6 +1624,8 @@ Client certificates authenticate clients to servers.
 | `openshift.io/kube-apiserver.kube-scheduler-client`           | Kube scheduler client certificate                          | kube-apiserver-operator     |
 | `openshift.io/kube-apiserver.kubelet-client`                  | API server authentication to kubelet                       | kube-apiserver-operator     |
 | `openshift.io/kube-apiserver.node-system-admin-client`        | Node system admin client certificate                       | kube-apiserver-operator     |
+| `openshift.io/etcd.client`                                    | etcd client authentication (kube-apiserver and etcd-operator to etcd) | etcd-operator |
+| `openshift.io/etcd.metrics-client`                            | etcd metrics client authentication (prometheus to etcd metrics) | etcd-operator |
 | `openshift.io/monitoring.grpc-client`                         | Thanos gRPC client cert (Thanos Querier)                   | cluster-monitoring-operator |
 | `openshift.io/installer.kubelet-client`                       | Kubelet bootstrap client certificate (Day-1 only)          | installer                   |
 
