@@ -278,13 +278,18 @@ Guest administrators set `spec.ingress.consoleURL` or
 uses a valid override for that endpoint's effective URL. Both URLs must
 resolve to distinct hostnames.
 
-Custom names must be outside the platform base domain. With a guest
-Infrastructure `status.apiServerURL` of `https://api.example.com:6443`,
-the operator reserves `example.com` and its subdomains. It falls back to
-the platform setting and reports the rejected override. A custom hostname
-whose first label is reserved, an SNI name the platform router serves, is
-retracted the same way, with a `ConfigClamped` reason. The router's SNI
-collision check is the final backstop.
+Custom names must stay out of the platform's per-cluster domain. With a
+guest Infrastructure `status.apiServerURL` of
+`https://api.example.com:6443`, the operator reserves `example.com` and
+its direct children, such as `api.example.com`. A custom hostname equal
+to the domain or one label under it is clamped to the platform value
+and reported through `ConfigClamped`. Anything deeper is customer
+territory, including delegated zones such as the guest ingress domain —
+preserved guest-side console URLs live there and are valid custom
+hostnames. The one-label scope matches what the platform can serve: the
+router's SNI ACLs match exact hostnames, and platform wildcard
+certificates cover exactly one label, so deeper subdomains cannot
+collide with platform serving names.
 
 Use a separate `kubernetes.io/tls` Secret for each endpoint.
 
