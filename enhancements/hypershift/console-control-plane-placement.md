@@ -330,11 +330,12 @@ names (SANs) do not cover both endpoints' hostnames. Failures are
 rejected before anything is mounted and reported through
 `ConfigClamped`.
 
-The operator watches effective certificate Secrets and rechecks on change.
-A rotation can introduce overlap after the terminator reloads its files.
-The operator reports a Degraded condition on the guest `Console`
-resource with the reason `OverlappingServingCerts`.
-The platform owner corrects overlapping platform certificates.
+One shape the admission checks cannot catch remains: a certificate
+whose SANs deliberately name the other endpoint's platform hostname —
+there is no accidental path, since customer certificates cover their
+own domains and never the platform's — combined with a later retraction
+of that endpoint's custom hostname. Until the certificate is corrected,
+browsers may coalesce downloads requests onto the console connection.
 
 Same-Secret renewals reload without a rollout. Renaming a mounted Secret
 requires a rollout. The downloads TLS proxy permits unauthenticated
@@ -582,7 +583,7 @@ access modes and correlates failures with router and API availability.
   a custom name. Escalate platform DNS or admission failures to networking.
 * **Certificate warning or ignored override.** Check hostname coverage,
   expiry, the trusted chain, and `ConfigClamped`. The platform owner
-  corrects certificate overlap or removes a confirmed stale platform copy.
+  corrects the certificate or removes a confirmed stale platform copy.
   The guest administrator fixes the custom name, certificate, or copy collision.
 * **Sign-in unavailable.** Check the issuer, redirect URI, guest Secret, and
   registration status. Check direct reachability of the issuer and discovered
