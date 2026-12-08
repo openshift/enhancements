@@ -34,6 +34,10 @@ HyperShift can run the web console, command-line interface (CLI) downloads,
 and console-operator in the hosted control plane (HCP) namespace. The
 platform router serves both endpoints. Configuration and status live in the
 guest cluster. Placement is opt-in, initially on Google Cloud Platform (GCP).
+Placement reuses the same console-operator codebase and reconcile logic as
+guest placement; only its deployment-side inputs move, under the documented
+placement contract — the config clamps, platform-owned Routes, the
+scheduling template, and fail-soft startup.
 
 ## Motivation
 
@@ -277,8 +281,10 @@ resolve to distinct hostnames.
 Custom names must be outside the platform base domain. With a guest
 Infrastructure `status.apiServerURL` of `https://api.example.com:6443`,
 the operator reserves `example.com` and its subdomains. It falls back to
-the platform setting and reports the rejected override. The reserved
-first-label check and the router's SNI collision check provide backstops.
+the platform setting and reports the rejected override. A custom hostname
+whose first label is reserved, an SNI name the platform router serves, is
+retracted the same way, with a `ConfigClamped` reason. The router's SNI
+collision check is the final backstop.
 
 Use a separate `kubernetes.io/tls` Secret for each endpoint.
 
@@ -313,14 +319,16 @@ can reuse an HTTP/2 connection across them. The router receives no second
 SNI and sends the request to the original backend.
 
 The API rejects the same platform Secret reference for both endpoints.
-Before promoting a guest certificate, the operator checks for coverage of
-another endpoint's hostname and rejects overlap. These checks use the
-certificate's subject alternative names (SANs).
+Before promoting a guest certificate, the operator verifies that its
+private key matches its certificate and that its subject alternative
+names (SANs) do not cover both endpoints' hostnames. Failures are
+rejected before anything is mounted and reported through
+`ConfigClamped`.
 
 The operator watches effective certificate Secrets and rechecks on change.
 A rotation can introduce overlap after the terminator reloads its files.
-The operator reports a Degraded condition on guest `ClusterOperator/console`
-with the reason `OverlappingServingCerts`.
+The operator reports a Degraded condition on the guest `Console`
+resource with the reason `OverlappingServingCerts`.
 The platform owner corrects overlapping platform certificates.
 
 Same-Secret renewals reload without a rollout. Renaming a mounted Secret
@@ -395,12 +403,13 @@ Konnectivity sidecars. The operator requires the template and the tunnel
 sidecar. It ignores guest overrides for workload management, unsupported
 config, and Route settings outside the supported inputs.
 
-The operator updates or deletes guest logo, OIDC CA, and custom certificate
-copies only when it owns the destination. It marks unmarked destinations
-with identical content using
-`console.operator.openshift.io/managed-copy: "true"`. Adoption changes only
-the mark. It refuses conflicting destinations and reports the conflict
-through `ConfigClamped` and an event.
+In placement mode, guest logo and OIDC CA copies land under fixed
+operator-owned names in the operand namespace (`console-custom-logo-*`,
+`console-oidc-provider-ca`) as plain creates and updates. Custom
+certificate carries are written under fixed names, marked
+`console.operator.openshift.io/managed-copy: "true"` on every write, and
+deleted only when marked — the mark is what the platform's opt-out
+cleanup keys on. Cluster mode is unchanged from upstream.
 
 #### Sessions
 
