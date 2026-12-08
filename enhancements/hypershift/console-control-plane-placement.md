@@ -514,9 +514,11 @@ Restore guest placement using the opt-out workflow before removing support.
 
 Existing clusters use guest placement until they opt in. For a supported
 upgrade with placement active, use a tested CPO and control-plane payload
-pair. CPO reconciles default Routes created by earlier previews in place
-and adopts them. Console-operator adopts matching unmarked certificate
-copies. Resolve conflicts through [Support Procedures](#support-procedures).
+pair. CPO reconciles its default Routes in place. Console-operator
+writes its certificate carries marked
+`console.operator.openshift.io/managed-copy: "true"` on every write, and
+cleanup on downgrade or opt-out deletes only marked copies. Resolve
+conflicts through [Support Procedures](#support-procedures).
 
 Guest CVO cleanup and control-plane readiness reconcile independently.
 An opt-in or opt-out can temporarily interrupt access. Before opting out,
