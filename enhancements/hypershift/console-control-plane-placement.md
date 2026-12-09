@@ -182,9 +182,11 @@ spec:
   console:
     placement: ControlPlane
     hostname: console.example.com
-    servingCertSecretName: my-console-cert
+    servingCertSecret:
+      name: my-console-cert
     downloadsHostname: downloads.example.com
-    downloadsCertSecretName: my-downloads-cert
+    downloadsCertSecret:
+      name: my-downloads-cert
 ```
 
 * `placement` accepts `Guest` or `ControlPlane`. The optional hostname and
@@ -192,8 +194,11 @@ spec:
 * `hostname` defaults to the API endpoint hostname with the leading `api`
   label replaced by `console`. `downloadsHostname` defaults to the resolved
   console hostname with the leading label replaced by `downloads`.
-* The certificate fields reference separate `kubernetes.io/tls` Secrets in
-  the HCP namespace. When a field is unset, CPO generates a fallback
+* `servingCertSecret` and `downloadsCertSecret` are object references
+  (`name` only, matching the `LocalObjectReference` shape used elsewhere
+  in the HostedCluster spec) to separate `kubernetes.io/tls` Secrets in
+  the HCP namespace. The Secret type pins `tls.crt` and `tls.key`, so no
+  key selector exists. When a field is unset, CPO generates a fallback
   certificate if PKI reconciliation is enabled. Clients must trust the
   control-plane root certificate authority (CA) to use that fallback.
 * Common Expression Language (CEL) validates the hostname syntax and
