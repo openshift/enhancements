@@ -3,8 +3,8 @@ title: forward-health-check-domain
 authors:
   - "@bentito"
 reviewers:
-  - "@gcs278" # DNS Operator API and Corefile reconciliation
-  - "@melvinjoseph86" # DNS test coverage
+  - "@Miciah" # DNS Operator API and Corefile reconciliation
+  - "@davidesalerno" # DNS forwarding behavior and rollout
 approvers:
   - "@Miciah"
 api-approvers:
