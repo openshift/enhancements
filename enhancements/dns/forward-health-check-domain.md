@@ -205,16 +205,24 @@ the valid spelling as submitted.
 type ForwardHealthCheckDomain string
 
 type UpstreamResolvers struct {
-    // healthCheckDomain specifies the absolute name used in upstream NS health probes.
-    // When omitted, the default probe name is the DNS root.
+    // healthCheckDomain specifies the absolute name used in NS health probes
+    // for the default forwarding block. A trailing dot is optional.
+    // The name must contain one or more dot-separated labels. Each label must
+    // have 1 to 63 ASCII letters, digits, or hyphens and must start and end
+    // with a letter or digit. The name can contain at most 253 characters
+    // excluding the trailing dot. When omitted, CoreDNS probes the DNS root (.).
     // +optional
     // +openshift:enable:FeatureGate=DNSForwardHealthCheckDomain
     HealthCheckDomain ForwardHealthCheckDomain `json:"healthCheckDomain,omitempty"`
 }
 
 type ForwardPlugin struct {
-    // healthCheckDomain specifies the absolute name used in upstream NS health probes.
-    // When omitted, the default probe name is the DNS root.
+    // healthCheckDomain specifies the absolute name used in NS health probes
+    // for this server entry's upstreams. A trailing dot is optional.
+    // The name must contain one or more dot-separated labels. Each label must
+    // have 1 to 63 ASCII letters, digits, or hyphens and must start and end
+    // with a letter or digit. The name can contain at most 253 characters
+    // excluding the trailing dot. When omitted, CoreDNS probes the DNS root (.).
     // +optional
     // +openshift:enable:FeatureGate=DNSForwardHealthCheckDomain
     HealthCheckDomain ForwardHealthCheckDomain `json:"healthCheckDomain,omitempty"`
