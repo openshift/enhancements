@@ -119,7 +119,7 @@ platform extends that check after supplying these inputs.
 
 1. A platform engineer starts with a hosted cluster with the `Console`
    capability. They meet the [version prerequisites](#version-skew-strategy)
-   and set `spec.console.placement: control-plane` on the HostedCluster.
+   and set `spec.console.placement: ControlPlane` on the HostedCluster.
 2. CPO deploys console-operator and omits its guest Deployment from the
    payload. The guest Cluster Version Operator (CVO) removes the
    `console-operator` Deployment in `openshift-console-operator`.
@@ -166,7 +166,7 @@ When the placement gate refuses the request, the platform engineer uses
 `ValidConsoleConfiguration` to identify and correct the failed prerequisite.
 The cluster uses guest placement, subject to the `Console` capability.
 
-To opt out, set `spec.console.placement: guest` or clear `spec.console`.
+To opt out, set `spec.console.placement: Guest` or clear `spec.console`.
 CPO removes the control-plane deployment and exposure. Guest CVO restores
 the guest console-operator on a payload reconciliation when `Console` is
 enabled. Users regain access once the guest console and ingress are ready.
@@ -180,15 +180,15 @@ to HostedCluster and HostedControlPlane.
 ```yaml
 spec:
   console:
-    placement: control-plane
+    placement: ControlPlane
     hostname: console.example.com
     servingCertSecretName: my-console-cert
     downloadsHostname: downloads.example.com
     downloadsCertSecretName: my-downloads-cert
 ```
 
-* `placement` accepts `guest` or `control-plane`. The optional hostname and
-  certificate fields require `control-plane`.
+* `placement` accepts `Guest` or `ControlPlane`. The optional hostname and
+  certificate fields require `ControlPlane`.
 * `hostname` defaults to the API endpoint hostname with the leading `api`
   label replaced by `console`. `downloadsHostname` defaults to the resolved
   console hostname with the leading label replaced by `downloads`.
