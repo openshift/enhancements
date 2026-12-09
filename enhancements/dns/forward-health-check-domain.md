@@ -93,11 +93,10 @@ ordinary cluster configuration. [CoreDNS PR 5281](https://github.com/coredns/cor
 
 Add an optional `healthCheckDomain` field to each API type that configures a
 `forward` block. In `openshift/api`, register the proposed
-`DNSForwardHealthCheckDomain` feature gate and generate schemas for the
-enabled and disabled feature sets. In `cluster-dns-operator`, ship the matching
-CRD and render a `health_check 500ms domain <fqdn>` directive for each
-configured block when the gate is enabled. The CoreDNS forward plugin already
-supports that directive.
+`DNSForwardHealthCheckDomain` feature gate and deliver the generated schema
+variants through the release payload. In `cluster-dns-operator`, read the
+gate and render a `health_check 500ms domain <fqdn>` directive for each
+configured block. The CoreDNS forward plugin already supports the directive.
 
 ### Workflow Description
 
@@ -165,6 +164,18 @@ probe, remove the field from the affected block. The operator will remove the
 directive and CoreDNS will reload that configuration. Leave `spec.servers`
 entries and unrelated forwarding options in place when making the edit.
 
+For the default block, this merge patch sets only the probe name. A merge
+patch with `healthCheckDomain` set to `null` removes it.
+
+```sh
+oc patch dns.operator.openshift.io default --type=merge \
+  -p '{"spec":{"upstreamResolvers":{"healthCheckDomain":"resolver-check.corp.example"}}}'
+```
+
+To change a per-zone block, edit the entry with the intended server name in
+`oc edit dns.operator.openshift.io default`. A merge patch containing a
+partial `spec.servers` list would replace the list.
+
 ### API Extensions
 
 Add the same optional string field to `UpstreamResolvers` and `ForwardPlugin`
@@ -177,19 +188,45 @@ on the `operator.openshift.io/v1` DNS resource.
 
 #### Field validation and representation
 
-Use the same named string type and validation for both fields. The proposed
-Go representation is a pointer to the named type with JSON omission and
-the `+optional` and `+openshift:enable:FeatureGate=DNSForwardHealthCheckDomain`
-markers on both fields. A nil pointer represents absence and an explicitly
-empty string fails validation. The schema has no default value. Do not add
-a mutating admission step or write a canonical spelling back to the API.
+The proposed Go API and CRD markers are below. Existing fields are
+elided. The string's zero value serializes as omission, and the schema
+rejects an explicit empty string sent on the wire. An optional scalar can
+use `omitempty` because the renderer only needs to distinguish a valid
+configured name from an unset field. The schema has no default and stores
+the valid spelling as submitted.
+[OpenShift API conventions for optional fields](https://github.com/openshift/enhancements/blob/master/dev-guide/api-conventions.md#pointers)
+
+```go
+// ForwardHealthCheckDomain is the DNS question name used to probe a forwarding upstream.
+// +kubebuilder:validation:MinLength=1
+// +kubebuilder:validation:MaxLength=254
+// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$`
+// +kubebuilder:validation:XValidation:rule="size(self) <= 253 || self.endsWith('.')",message="must be at most 253 characters excluding the trailing dot"
+type ForwardHealthCheckDomain string
+
+type UpstreamResolvers struct {
+    // healthCheckDomain specifies the absolute name used in upstream NS health probes.
+    // When omitted, the default probe name is the DNS root.
+    // +optional
+    // +openshift:enable:FeatureGate=DNSForwardHealthCheckDomain
+    HealthCheckDomain ForwardHealthCheckDomain `json:"healthCheckDomain,omitempty"`
+}
+
+type ForwardPlugin struct {
+    // healthCheckDomain specifies the absolute name used in upstream NS health probes.
+    // When omitted, the default probe name is the DNS root.
+    // +optional
+    // +openshift:enable:FeatureGate=DNSForwardHealthCheckDomain
+    HealthCheckDomain ForwardHealthCheckDomain `json:"healthCheckDomain,omitempty"`
+}
+```
 
 The CRD validates a name containing one or more ASCII labels separated by
 dots, with at most one terminal dot. A label contains 1 to 63 characters
 drawn from letters, digits, and interior hyphens. The length excluding the
-terminal dot is at most 253 characters. Use a schema pattern for label
-syntax and a bounded length check that accounts for the optional dot.
-The operator validates the same syntax and renders a lowercase absolute
+terminal dot is at most 253 characters. The length bound plus the CEL rule
+allow a 254-character value only when its last character is the terminal
+dot. The operator validates the same syntax and renders a lowercase absolute
 name with one terminal dot. This confines the rendered Corefile argument to
 a single token and makes equivalent spellings produce identical output.
 
@@ -210,23 +247,78 @@ addresses, and forwarding zones.
 
 Enable the gate for the `SelfManaged` profile in `TechPreviewNoUpgrade` for the
 initial release. The API generator produces separate schema variants when
-the property differs by feature set or profile. In the default schema, the
-property is absent and Kubernetes applies its normal unknown-field handling.
-Strict server-side validation should report an attempt to set it. The
-operator uses the gate state reported for its payload version and skips the
-feature when the gate is disabled, even if a field is supplied to the
-reconciler. Profile and feature-set selection must be consistent across the
-API and operator. [OpenShift API feature-gated schemas](https://github.com/openshift/api#adding-new-fields)
+the property differs by feature set or profile. The operator uses the gate
+state reported for its payload version, including when a schema permits the
+field and the runtime gate is disabled.
 
-The DNS Operator ships the generated DNS CRD in its release manifests.
-Today its update and verify scripts copy and compare a single unsuffixed
-file. Update that path to ship and verify the applicable generated variants
-and their release-selection annotations. Ensure that each payload
-profile and feature set installs exactly one DNS CRD schema, and replace the
-old unsuffixed manifest when the generator emits separate files. Check a
-real 5.2 payload for both the enabled and default schemas.
-[OpenShift API manifest merge](https://github.com/openshift/api#manifest-merge),
-[DNS Operator CRD update script](https://github.com/openshift/cluster-dns-operator/blob/main/hack/update-generated-crd.sh)
+| Cluster and feature set | DNS schema | Operator behavior |
+| --- | --- | --- |
+| Standalone, `Default` | Field absent. Strict server-side validation rejects it as unknown. | Use the root probe. |
+| Standalone, `TechPreviewNoUpgrade` | Field present with the validation above. | Render the custom name for each block with a value. |
+| Hosted, `TechPreviewNoUpgrade` | Guest schema delivery is outside the initial 5.2 scope. | Gate remains disabled. Use the root probe. |
+| `CustomNoUpgrade` | The generator can include gated fields in its broader schema. | Render a configured name only if the runtime gate is enabled. |
+
+[OpenShift API feature-gated schemas](https://github.com/openshift/api#adding-new-fields),
+[OpenShift API manifest merge](https://github.com/openshift/api#manifest-merge)
+
+#### Release payload ownership
+
+The payload handoff in [openshift/api#3189](https://github.com/openshift/api/pull/3189)
+adds the DNS and DNSNameResolver manifests from `openshift/api` to
+`payload-manifests/crds`. The paired
+[operator cleanup](https://github.com/openshift/cluster-dns-operator/pull/512)
+removes the copies in the DNS Operator image after verifying the replacement
+CRDs on install and upgrade. The 5.2 design depends on that handoff. A copied
+ungated DNS CRD from the operator could otherwise compete with the gated CRD
+from the API payload.
+
+1. Verify the baseline handoff in a built payload. DNS and DNSNameResolver
+   must remain available after the operator image stops contributing its
+   CRD files, with existing custom resources retained.
+2. Add the field to the canonical `dnses.operator.openshift.io` CRD in
+   `openshift/api/operator/v1`. Regenerate the feature-gate payload files
+   first, then generate and merge the CRD schemas. The CRD merger reads
+   `payload-manifests/featuregates`; stale gate files can yield a Tech
+   Preview CRD with neither field even when the gated partial exists.
+   The API payload script copies `0000_70_dns_00_dnses*.crd.yaml` and
+   preserves the annotations used for release selection.
+3. Verify a feature payload contains the API-owned variants and no
+   operator-owned copy. After selection, each tested feature set installs
+   one schema for `dnses.operator.openshift.io`. Check the two paths in
+   discovery on both a `Default` and a `TechPreviewNoUpgrade` cluster before
+   using either one in an end-to-end test.
+
+Update the existing CRD in place. Adding the field does not change the CRD
+name, resource scope, or storage version. A local-development bundle must
+include the same canonical variant as its intended feature set if it is
+used to test admission for these fields.
+[API payload copy script](https://github.com/openshift/api/blob/release-5.2/hack/update-payload-crds.sh)
+
+Generate the artifacts from the API repository in this order when adding
+the source gate and fields:
+
+```sh
+make update-payload-featuregates
+API_GROUP_VERSIONS=operator.openshift.io/v1 make update-codegen-crds
+```
+
+Compare the DNS resource schemas down to the two property paths, not
+just the filename or feature-set annotation. Check the corresponding release
+gate manifest enables `DNSForwardHealthCheckDomain` for the self-managed
+Tech Preview profile. Both files are inputs to the payload verification.
+
+An API generation prototype on the 5.2 branch produced these manifests
+under `payload-manifests/crds`:
+
+| Generated manifest | `healthCheckDomain` in both paths |
+| --- | --- |
+| `0000_70_dns_00_dnses-SelfManagedHA-TechPreviewNoUpgrade.crd.yaml` | Present with the shared validation rules |
+| `0000_70_dns_00_dnses-SelfManagedHA-Default.crd.yaml` | Absent |
+| `0000_70_dns_00_dnses-Hypershift-TechPreviewNoUpgrade.crd.yaml` | Absent |
+
+These are generated artifacts. Installed-cluster tests still need to verify
+that the payload selects the expected CRD and that the operator observes
+the corresponding gate.
 
 ### Topology Considerations
 
@@ -270,6 +362,19 @@ deployment.
 ### Implementation Details/Notes/Constraints
 
 #### Operator reconciliation
+
+The API server validates the requested state, the operator owns the
+ConfigMap, and each CoreDNS pod reads and reloads the projected Corefile.
+Upstream reachability remains runtime state in CoreDNS.
+
+```mermaid
+flowchart LR
+    DNS["DNS resource"] -->|reconcile| Operator["DNS Operator"]
+    Gate["FeatureGate status"] --> Operator
+    Operator -->|validated Corefile| ConfigMap["dns-default ConfigMap"]
+    ConfigMap -->|projection and reload| CoreDNS["CoreDNS pod"]
+    CoreDNS -->|recursive NS probe after a forwarding error| Upstream["Configured upstream"]
+```
 
 The operator reads the release-aware gate through the same feature-gate
 accessor it uses for `DNSNameResolver`. The managed reconciliation path
@@ -322,13 +427,16 @@ independent of this upstream health state.
 
 #### Delivery sequence
 
-1. Merge the gate, API fields, validation tests, and generated schemas in
-   `openshift/api`. [API story](https://redhat.atlassian.net/browse/NE-3015)
-2. Vendor that API in the DNS Operator, package the generated CRD variants,
-   and add rendering, verification, and operator tests. Test against the
-   CoreDNS image actually shipped in the 5.2 payload.
+1. Complete the API payload handoff and verify the operator copy has been
+   removed before shipping a gated DNS schema.
+   [NE-2978](https://redhat.atlassian.net/browse/NE-2978)
+2. Merge the gate, API fields, validation tests, and generated payload
+   schemas in `openshift/api`. [API story](https://redhat.atlassian.net/browse/NE-3015)
+3. Vendor that API in the DNS Operator and add gated rendering and
+   reconciliation tests. Test the generated Corefile with the CoreDNS
+   image actually shipped in the 5.2 payload.
    [Operator story](https://redhat.atlassian.net/browse/NE-3016)
-3. Run the probe and recovery tests in the 5.2 Tech Preview suite and publish
+4. Run the probe and recovery tests in the 5.2 Tech Preview suite and publish
    instructions for choosing a probe name and reverting the field.
    [CI story](https://redhat.atlassian.net/browse/NE-1768),
    [Documentation story](https://redhat.atlassian.net/browse/OSDOCS-12474)
@@ -371,9 +479,8 @@ introduces multiple DNS CRD artifacts where the operator currently ships one.
 
 ## Open Questions
 
-- Confirm with DNS and API reviewers the field and gate names, the syntax
-  contract for single-label names and the terminal dot, and which generated
-  CRD artifacts the operator must package for the selected profile.
+- Confirm with DNS and API reviewers the proposed field and gate names and
+  the literal validation contract above.
 - Confirm with Service Delivery whether ROSA Classic, ROSA HCP, OSD, and ARO
   can offer the feature. For each proposed service, confirm who can write the
   DNS resource, whether the service can run this feature set, and who owns
@@ -382,6 +489,12 @@ introduces multiple DNS CRD artifacts where the operator currently ships one.
 ## Test Plan
 
 ### API and payload verification
+
+The generation prototype exercised each emitted Tech Preview property
+with the Kubernetes OpenAPI and CEL validators. Both fields accepted
+valid dotted and undotted names at the length boundaries and rejected the
+empty value, root, malformed labels, and overlong names. The API and payload
+tests below cover full resource requests and release selection.
 
 - Add create and update cases for both paths in the DNS API test suite. Cover
   omitted fields, removal, mixed case, single-label names, a terminal dot,
@@ -422,15 +535,30 @@ receives. Keep the backup healthy. Use queries with unique names and observe
 one CoreDNS instance so that caches and replica selection cannot hide which
 upstream answered.
 
-1. With the field omitted, induce a forwarding transport error. Confirm
-   that the preferred upstream sees failed root probes and subsequent queries
-   use the backup even though the preferred upstream can answer those names.
+For example, borrow the addresses below for returned DNS records. The
+resolver endpoints themselves are the fixture's cluster-reachable addresses.
+The fixture exposes counts for each QNAME and QTYPE and can change responses
+without changing the DNS resource or restarting CoreDNS.
+
+| Input | Preferred resolver | Backup resolver |
+| --- | --- | --- |
+| Fresh `<nonce>.apps.test.example. IN A` | Return `192.0.2.10`. | Return `192.0.2.20`. |
+| One-shot `trigger-<nonce>.apps.test.example. IN A` | Drop this application exchange to start a probe. | Return `192.0.2.20`. |
+| `. IN NS` | Drop and count the probe. | Reply to the probe. |
+| `probe.apps.test.example. IN NS` | Reply to the probe and record flags and transport. | Reply to the probe. |
+
+1. With the field omitted, verify a fresh application lookup returns
+   `192.0.2.10`. Send the one-shot trigger and wait until the preferred
+   upstream has received enough unanswered root probes to cross CoreDNS's
+   existing failure threshold. A fresh application lookup then returns
+   `192.0.2.20`, and the preferred upstream sees no request for that query.
+   Confirm it still answers an application lookup addressed directly to it.
 2. Configure the custom name and wait for the selected CoreDNS instance to
    apply it. Induce another forwarding error and verify that the preferred
    upstream receives the exact configured `IN NS` question with recursion
    desired. Confirm that it recovers and resumes answering uncached queries.
-   Require observation of the probe because reloading alone can reset
-   upstream state.
+   Require evidence of that probe after the trigger and before asserting the
+   answer `192.0.2.10`. Reloading alone can reset upstream state.
 3. Make the preferred upstream unavailable for both probes and queries.
    Verify failover to the backup. Restore the preferred upstream without
    changing the DNS resource. Verify that a successful custom probe lets
@@ -467,10 +595,14 @@ feature set's upgrade limitations.
 
 Use Tech Preview results to confirm that administrators at affected sites
 can keep DNS managed and recover from an unsuitable probe name. Confirm the
-final API contract, platform scope, and steady-state CI coverage before
-enabling the gate by default. Demonstrate the supported update path on an
-upgradeable configuration and resolve the skew cases below. Track default
-enablement in a separate release decision after 5.2.
+final API contract, platform scope, and steady-state CI coverage. Tag QE
+cases with `[OCPFeatureGate:DNSForwardHealthCheckDomain]` and meet the OpenShift
+feature-gate promotion criteria before enabling the gate by default. Cover
+default forwarding, per-zone isolation, update and removal, upstream
+recovery, and DNS over TLS in those cases. Demonstrate the supported update
+path on an upgradeable configuration and resolve the skew cases below.
+Track default enablement in a separate release decision after 5.2.
+[OpenShift feature-gate promotion criteria](https://github.com/openshift/api/blob/release-5.2/README.md#defining-featuregate-e2e-tests)
 
 ### Removing a deprecated feature
 
