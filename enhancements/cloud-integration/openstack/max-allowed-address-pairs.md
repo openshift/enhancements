@@ -24,7 +24,7 @@ see-also:
 ## Summary
 
 Standalone OpenShift clusters on OpenStack currently use a default limit of 10 allowed address pairs per Neutron port when calculating Egress IP capacity. OpenStack administrators have the option to configure Neutron with a different limit; however, OpenShift cannot inherit a modified configuration because the value is
-hardcoded in the Cloud Network Config Controller (CNCC). Because the neutron configuration cannot be automatically discovered through its API, we are proposing the addition of an optional `OpenStack.maxAllowedAddressPairs` field to the `Infrastructure` API, allowing administrators to mirror the OpenStack configuration in their OpenShift clusters. The Cluster Network Operator (CNO) would consume this field and pass it to the CNCC. 
+hardcoded in the Cloud Network Config Controller (CNCC). Because the neutron configuration cannot be automatically discovered through its API, we are proposing the addition of an optional `OpenStack.maxAllowedAddressPairs` field to the `Infrastructure` API, allowing administrators to mirror the OpenStack configuration in their OpenShift clusters. The Cluster Network Operator (CNO) would reconcile the configured value into `Infrastructure.status.platformStatus.openstack` using its existing spec-to-status machinery, consume the status value, and pass it to the CNCC.
 
 ## Motivation
 A current OpenShift user requested this capability because it is blocking a migration to OVN.
@@ -37,6 +37,7 @@ A current OpenShift user requested this capability because it is blocking a migr
 
 - Expose an optional OpenStack field in the `Infrastructure` API so users can configure the max allowed address pairs per Neutron port.
 - Reject explicitly configured values less than 1 through API validation.
+- Reconcile the configured value from `Infrastructure.spec` into `Infrastructure.status` using CNO's existing machinery.
 - Allow CNO to pass the configured value to the cloud-network-config-controller, which uses it in its existing Egress IP capacity calculation.
 - Preserve current behavior when the field is omitted; the controller continues to use its existing default of 10.
 
@@ -49,7 +50,7 @@ A current OpenShift user requested this capability because it is blocking a migr
 
 ## Proposal
 
-Add an optional `maxAllowedAddressPairs` field to the OpenStack platform configuration in the cluster-scoped `Infrastructure` API. When set, the API accepts only positive values. CNO will read the configured value and pass it to the cloud-network-config-controller. The controller uses the value as the Neutron allowed-address-pair capacity when calculating Egress IP capacity for node ports.
+Add an optional `maxAllowedAddressPairs` field to the OpenStack platform configuration in the cluster-scoped `Infrastructure` API. When set, the API accepts only positive values. CNO will reconcile `spec.platformSpec.openstack` with `status.platformStatus.openstack` using its existing spec-to-status machinery, consume the status value and pass it to the cloud-network-config-controller. The controller uses the value as the Neutron allowed-address-pair capacity when calculating Egress IP capacity for node ports.
 
 The administrator must set the field to match the OpenStack cloud's Neutron configuration if different from the default. 
 Omitting the field preserves the existing behavior, which defaults to 10.
@@ -76,7 +77,7 @@ Omitting the field preserves the existing behavior, which defaults to 10.
    ```
 
 3. The OpenShift API validates that an explicitly supplied value is greater than zero. Values of zero or less are rejected and are not persisted.
-4. CNO observes the configured `Infrastructure` value and passes it to the cloud-network-config-controller.
+4. CNO reconciles `spec.platformSpec.openstack.maxAllowedAddressPairs` into `status.platformStatus.openstack.maxAllowedAddressPairs` through its existing Infrastructure spec-to-status machinery, reads the status value and passes it to the cloud-network-config-controller.
 5. The cloud-network-config-controller uses the configured limit in its existing calculation.
 
 If the field is omitted, CNO does not provide an override and the controller retains its current default of 10. If the OpenStack administrator changes Neutron's limit, the cluster administrator must update the `Infrastructure` value to keep the two configurations in sync.
@@ -86,7 +87,7 @@ If the field is omitted, CNO does not provide an override and the controller ret
 
 This enhancement adds a field to the existing `Infrastructure.config.openshift.io/v1` API.
 
-The proposed field is `spec.platformSpec.openstack.maxAllowedAddressPairs`, an optional integer. When set, its minimum value is 1.
+The proposed field is `spec.platformSpec.openstack.maxAllowedAddressPairs`, an optional integer. When set, its minimum value is 1. The corresponding `status.platformStatus.openstack.maxAllowedAddressPairs` field stores the reconciled value to be consumed by CNO.
 
 
 ### Topology Considerations
@@ -115,7 +116,7 @@ This enhancement is specific to the OpenShift `Infrastructure` API and OpenShift
 
 ### Implementation Details/Notes/Constraints
 
-The intended API shape is:
+The intended spec API shape is:
 
 ```go
 // maxAllowedAddressPairs is the maximum number of allowed address pairs
@@ -156,7 +157,7 @@ None
 ## Test Plan
 
 - **API validation tests:** Verify that omission is accepted without materializing a value, positive values are accepted, and zero and negative values are rejected. Verify update and removal behavior for the optional field. The API repository contains tests for these cases.
-- **CNO integration tests:** Verify that CNO reads the value from the standalone cluster's OpenStack `Infrastructure` resource and passes it through the self-hosted controller configuration.
+- **CNO integration tests:** Verify that CNO reconciles the standalone cluster's OpenStack `Infrastructure` spec value with the status, reads the status value, and passes it through the self-hosted controller configuration. Verify updates and removal clear value.
 - **Controller tests:** Retain the controller unit tests for custom values, default behavior, existing address-pair accounting, and a configured limit below existing port usage.
 - **End-to-end testing:** On OpenStack, verify that a value above 10 allows the controller to calculate Egress IP capacity using the configured limit, and verify that clusters omitting the field retain the current default behavior. Include a test where the configured value matches the cloud's Neutron limit.
 - Test the standalone OpenStack path in CI/QE. Hosted-cluster testing is out of scope and belongs to a future HyperShift integration enhancement.
@@ -200,9 +201,9 @@ the documented default behavior when the field is absent.
 
 ## Operational Aspects of API Extensions
 
-This enhancement adds one optional field to an existing API object. Schema validation is performed by the API and rejects explicitly configured values below 1. The field does not increase API object counts or add a per-request cloud call.
+This enhancement adds an optional spec field and its corresponding status field to an existing API object. Schema validation rejects explicitly configured spec values below 1. These fields do not increase API object counts or add a per-request cloud call.
 
-The operational effect is limited to the existing CNO/cloud-network-config-controller configuration flow. Changing the field causes CNO to propagate the updated value according to its normal reconciliation behavior. Controller availability and Neutron API availability remain governed by the existing components; no new availability dependency is introduced for unrelated API requests.
+The operational effect is limited to the existing CNO/cloud-network-config-controller configuration flow. Changing the spec field causes CNO to reconcile it into status using its existing machinery and propagate the status value according to its normal reconciliation behavior. Controller availability and Neutron API availability remain governed by the existing components; no new availability dependency is introduced for unrelated API requests.
 
 A positive value is not proof that the same value is configured in Neutron. If the values differ, the controller may overestimate or underestimate capacity, and Neutron may reject operations that exceed its actual limit. Existing controller errors and status/logging are the primary signals for these failures; this enhancement does not add new metrics or alerts.
 
