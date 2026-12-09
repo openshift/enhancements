@@ -28,8 +28,7 @@ see-also:
 OpenShift cluster administrators can choose the DNS name that CoreDNS sends in
 upstream forwarding health probes. The DNS Operator API exposes the setting
 for the default forwarder and separately for each configured group of forwarding
-zones. The DNS Operator continues to own the generated Corefile. OpenShift 5.2
-targets the `TechPreviewNoUpgrade` feature set.
+zones. OpenShift 5.2 targets the `TechPreviewNoUpgrade` feature set.
 
 ## Motivation
 
