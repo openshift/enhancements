@@ -17,7 +17,7 @@ approvers:
 api-approvers:
   - "@joelspeed"
 creation-date: 2026-09-04
-last-updated: 2026-12-02
+last-updated: 2026-12-09
 status: provisional
 tracking-link:
   - https://redhat.atlassian.net/browse/OCPSTRAT-3602
@@ -104,7 +104,7 @@ continues under the site's existing platform configuration.
 | `UserManaged` | `UserManaged` | Keep site/installer DNS and site access. On SNO, clients can reach the node directly. |
 | `ClusterManaged` | `UserManaged` | DNS-only. CoreDNS resolves `api`, `api-int`, and `*.apps` names to discovered node addresses. |
 | `ClusterManaged` | `OpenShiftManagedDefault` | OpenShift manages dedicated API and ingress VIPs. Managed DNS publishes those addresses after the services are reachable. |
-| `UserManaged` | `OpenShiftManagedDefault` | Candidate combination. CNO rejects this pairing until site DNS has been qualified for startup and cutover. |
+| `UserManaged` | `OpenShiftManagedDefault` | Candidate combination. CNO rejects this pairing until site DNS is qualified against HAProxy's `api-int` startup check and cutover ordering. |
 
 `ClusterManaged` for DNS and `OpenShiftManagedDefault` for LB both assign
 ownership to OpenShift. The latter is the existing on-prem LB enum. The two
@@ -149,10 +149,13 @@ decision][assisted]
 2. Apply the Infrastructure policy once. CNO acceptance starts the cutover on
    the existing SNO.
 3. Keep the working DNS answers while starting the VIP services. Verify API
-   access through the API VIP and a route through the ingress VIP before
-   publishing either VIP in managed DNS. HAProxy starts only after its
-   initializer can reach `api-int`. After an interruption, repeat the checks
-   before advancing to DNS publication.
+   access through the API VIP and a cluster-owned ingress health target through
+   the ingress VIP before publishing either VIP in managed DNS. HAProxy starts
+   only after its `verify-api-int-resolvable` init container reaches `api-int`.
+   After an interruption or reboot, repeat those checks before advancing to DNS
+   publication. Two enforcement models are under evaluation: a single MCO
+   rollout where `corednsmonitor` gates the switch locally, or a two-stage
+   CNO-driven rollout that updates status once VIP checks pass.
 4. CNO reports `Ready` after the final configuration has rolled out and the
    published names serve API and ingress traffic. Verify DNS and access from a
    site client, and Machine Config Server (MCS) reachability and certificates
@@ -200,6 +203,10 @@ spec:
 Proposed Go field shapes in `config/v1` (validation markers omitted):
 
 ```go
+const (
+    InfrastructureDNSManagementClusterManaged InfrastructureDNSManagement = "ClusterManaged"
+    InfrastructureDNSManagementUserManaged    InfrastructureDNSManagement = "UserManaged"
+)
 type InfrastructureNetworkingSpec struct {
     DNS          InfrastructureDNS          `json:"dns"`
     LoadBalancer InfrastructureLoadBalancer `json:"loadBalancer"`
@@ -209,7 +216,7 @@ type InfrastructureDNS struct {
 }
 type InfrastructureDNSManagement string
 type InfrastructureLoadBalancer struct {
-    Type PlatformLoadBalancerType `json:"type"`
+    Type                    PlatformLoadBalancerType           `json:"type"` // OpenShiftManagedDefault | UserManaged
     OpenShiftManagedDefault *OpenShiftManagedDefaultNetworking `json:"openShiftManagedDefault,omitempty"`
 }
 type OpenShiftManagedDefaultNetworking struct {
@@ -218,9 +225,9 @@ type OpenShiftManagedDefaultNetworking struct {
     MachineNetworks      []CIDR `json:"machineNetworks"`
 }
 type InfrastructureNetworkingStatus struct {
-    Accepted   *AcceptedInfrastructureNetworking    `json:"accepted,omitempty"`
-    Endpoints  *InfrastructureNetworkingEndpoints   `json:"endpoints,omitempty"`
-    Conditions []metav1.Condition                   `json:"conditions,omitempty"`
+    Accepted   *AcceptedInfrastructureNetworking  `json:"accepted,omitempty"`
+    Endpoints  *InfrastructureNetworkingEndpoints `json:"endpoints,omitempty"`
+    Conditions []metav1.Condition                 `json:"conditions,omitempty"`
 }
 type AcceptedInfrastructureNetworking struct {
     Generation    int64                        `json:"generation"`
@@ -235,13 +242,19 @@ type InfrastructureNetworkingEndpoints struct {
 The managed branch is required for `OpenShiftManagedDefault` and forbidden for
 `UserManaged`. Its atomic lists follow the on-prem address model. Each VIP list
 contains one address per selected family, up to two. Families and order must
-match across lists, and all VIPs must fall within the one to 32 unique machine
-CIDRs. Admission enforces syntax, these relationships, and lifecycle rules. A
-never-accepted request may be corrected or withdrawn. Once accepted, ownership
-may move from user-managed to managed through a supported handoff. Admission
-rejects the reverse, removal of an accepted parent, or changes to accepted
-managed VIPs and networks. Existing platform-specific VIP mutation rules still
-apply to their original fields. [Bare-metal API][onprem-api]
+match across lists, and all VIPs must be distinct, usable unicast host addresses
+(excluding network and broadcast addresses) within the one to 32 unique machine
+CIDRs. Admission enforces syntax, these relationships, and lifecycle rules using
+root-level `FeatureGateAwareXValidation` CEL rules comparing `spec.networking`
+against `status.networking.accepted`, following the pattern used by
+`MutableTopology` without adding a webhook. A never-accepted request may be
+corrected or withdrawn. Once accepted, ownership may move from user-managed to
+managed through a supported handoff. Admission rejects the reverse, removal of
+an accepted parent, or changes to accepted managed VIPs and networks. Because
+accepted VIPs are immutable in this delivery, resolving a post-acceptance LAN IP
+conflict requires freeing the address on the site network while existing DNS
+remains in service. Existing platform-specific VIP mutation rules still apply to
+their original fields. [Bare-metal API][onprem-api]
 
 #### Accepted configuration and completion
 
@@ -252,8 +265,9 @@ installed DNS assets, and consumer compatibility before publishing
 Probes of newly requested VIPs begin after MCO deploys the services that answer
 them. A rejection at generation 13 can therefore leave the generation 12
 snapshot serving traffic. The wrapper keeps that payload and its provenance
-together. Endpoints report the observed addresses separately, including
-discovered node addresses for DNS-only SNO.
+together. `endpoints` reports the currently serving addresses separately: node
+addresses for DNS-only SNO, updated to the managed VIPs only after cutover
+completes rather than immediately on acceptance.
 
 For example, this status excerpt identifies the DNS-only policy MCO still serves
 after CNO rejects a newer request on the same Infrastructure object:
@@ -290,24 +304,26 @@ status:
 | `Accepted` | CNO accepted the request for deployment, or rejected it with a reason and message. A rejection retains the last accepted snapshot. |
 | `Ready` | The accepted configuration has rolled out to affected nodes and the selected services pass their checks. Rejection, rollout in progress, and failed health checks make it false with distinct reasons. |
 
-Completion requires both conditions true, their `observedGeneration` and
-`accepted.generation` matching the current Infrastructure generation. Health
-changes can clear readiness later. These conditions belong only to networking.
-The proposed single completion signal serves administrators and future topology
-consumers. Reporting continuing health as a separate `Available` condition is an
-alternative for API review.
+Completion requires both conditions true, with their `observedGeneration` and
+`accepted.generation` matching the current Infrastructure generation. These
+conditions belong only to networking and do not degrade unrelated operators.
+Reporting ongoing service health in a separate `Available` condition rather than
+clearing `Ready` later is an open alternative for API review.
 
 MCO's operator embeds Infrastructure in `ControllerConfig.spec.infra`. Its
 template controller uses the retained `status.networking.accepted.configuration`
-even when the newest request failed. CNO observes ControllerConfig processing
-and the existing MachineConfigPool (MCP) target/applied configuration
-references, conditions, and counts. This proposal uses the existing MCP status
-API. CNO must associate the accepted policy with the render MCO actually
-produced before using those observations. An already updated pool can still be
-serving the previous configuration. Identical rendered content may reuse the
-existing target. CNO then tests selected DNS answers and forwarding, TLS to the
-API VIP with the expected name and CA, and a route through the ingress VIP. The
-exact policy-to-render association is an open integration decision.
+even when the newest request failed. CNO reuses the existing MachineConfigPool
+(MCP) status API without schema changes. Because an already updated pool can
+still serve a prior configuration and identical renders reuse the target name,
+CNO must correlate the accepted policy with the render MCO produced. The
+candidate approach waits for `ControllerConfig` template completion matching
+`accepted.generation` and confirms the MCP target incorporates the updated
+source MachineConfig revision (for example, via an MCO-owned pool annotation
+recording merged source UID/generation and target name). CNO then tests selected
+DNS answers and forwarding, TLS to the API VIP with the expected name and CA,
+and a cluster-owned ingress health target (such as the ingress canary endpoint)
+through the ingress VIP. The exact render-correlation mechanism and steady-state
+probe cadence remain open integration decisions.
 [ControllerConfig conversion][cc] · [MCP rollout status][mcp]
 
 #### Coexistence and authority
@@ -326,14 +342,11 @@ must agree on who writes it, what its default is, what its addresses represent,
 and which updates are allowed. If an older component still reads that field
 after the move, a single writer copies the accepted value into it.
 
-For example, AWS `PlatformDefault` uses provider DNS and provider LBs.
-`ClusterHosted` selects cluster-hosted installation DNS while retaining provider
-LBs. The cloud selector is immutable after installation. Cloud status has
-separate sets of up to 16 addresses **each** for API, internal API, and ingress,
-populated after LB creation. The on-prem one-VIP-per-family limit applies to
-VIPs OpenShift will serve. A choice of which provider address to publish in DNS
-belongs to the cloud renderer. The provider remains authoritative for the full
-lists and its bootstrap/resolver path. [Cloud API][cloud-api] · [Cloud
+Cloud platforms retain their own provider-LB and address-discovery semantics.
+For example, AWS `ClusterHosted` DNS is an immutable install-time choice that
+retains provider LBs and separate status lists of up to 16 addresses each for
+API, internal API, and ingress. The one-VIP-per-family limit applies only to
+on-prem VIPs OpenShift serves. [Cloud API][cloud-api] · [Cloud
 renderer][cloud-render]
 
 ### Topology Considerations
@@ -363,8 +376,10 @@ bootstrap, multi-node rollout, and failover qualification.
    single-node.
 3. Request compact topology through its own workflow. The
    cluster-config-operator checks node readiness and healthy voting etcd
-   membership, then verifies rollout and access on the expanded cluster. Managed
-   networking readiness supplements those checks only for selected services.
+   membership, then verifies rollout and access on the expanded cluster. When
+   managed networking is selected, CNO evaluates `Ready` against the expanded
+   control-plane node set and pool rollout so a pre-transition SNO `Ready=True`
+   cannot certify the expanded cluster.
    [Mutable topology EP](topologies/mutable-topology.md)
 
 #### Single-node Deployments or MicroShift
@@ -383,30 +398,35 @@ combination are supported.
 
 #### MCO and baremetal-runtimecfg
 
-MCO owns template selection, generated MachineConfigs, and rollout.
-baremetal-runtimecfg supplies init and sidecar commands inside the static pods.
-Select assets from accepted policy on platform `None`, retaining role and
-topology overrides. Loading the entire on-prem directory would also replace the
-base node-IP unit with one that depends on VIPs, breaking DNS-only discovery.
+MCO owns the rendering machinery, generated MachineConfigs, and node rollout;
+networking, on-prem, and SNO template owners maintain the networking template
+content under MCO's `OWNERS` structure. `baremetal-runtimecfg` supplies init and
+sidecar commands inside the static pods. On platform `None`, static pods run in
+`openshift-kni-infra` (matching `OCPSTRAT-3609`'s merged `sno-coredns` pod).
+Select assets from accepted policy while retaining role and topology overrides.
+Loading the entire on-prem directory would override `_base`'s
+`nodeip-configuration.service` with one that depends on VIPs, breaking DNS-only
+discovery.
 
 | Selected service | Node configuration |
 | --- | --- |
-| Managed DNS on node addresses | CoreDNS manifest and Corefile for `api`, `api-int`, and application records. Both `runtimecfg render` and `corednsmonitor` use `--discover-node-ip`. Keep node-IP discovery enabled and feed the resolver/monitor the local upstreams. Omit forwarding if no usable upstream exists. |
-| Managed LB and DNS on VIPs | Render keepalived, control-plane API HAProxy, VIP health checks, and the VIP-based CoreDNS/resolver configuration. Ingress uses its VIP and router. Enable the non-bootstrap unicast keepalived monitor to accept one real backend on SNO while retaining the guard against an empty backend set. |
+| Managed DNS on node addresses | Reuse `OCPSTRAT-3609`'s `sno-coredns` static pod, Corefile, and `sno-resolv-prepender` for `api`, `api-int`, and application records. Both `runtimecfg render` and `corednsmonitor` use `--discover-node-ip`. Keep `_base`'s `nodeip-configuration.service` enabled and feed the resolver/monitor local upstreams, omitting forwarding if no usable upstream exists. |
+| Managed LB and DNS on VIPs | Render on-prem `keepalived`, control-plane API `haproxy`, VIP health checks, and VIP-based `coredns` and `on-prem-resolv-prepender` in `openshift-kni-infra`. Ingress uses its VIP and router. Enable the non-bootstrap unicast keepalived monitor to accept one real backend on SNO while retaining the guard against an empty backend set. |
 | Site-managed service | Preserve the eligible site's serving and resolver configuration. Only activate assets selected for cluster management. |
 
 [Runtime DNS inputs][discovery] · [Keepalived update guard][guard]
 
 #### Installer, Assisted/ABI, and image-based installation
 
-The installer resolves DNS and LB ownership once. Bootstrap-in-place and the
-first in-cluster MCO render use those persisted settings and produce the same
-node MachineConfig for the same release. A delayed CNO or an MCO restart
-before first acceptance preserves the booted networking. On the running
-cluster, later edits to `Infrastructure.spec.networking` take effect only after
-CNO accepts them. Bootstrap has its own MCO manifest selection and installer
-copy step. Test it independently of steady-state templates. [Bootstrap
-renderer][bootstrap]
+The installer resolves DNS and LB ownership once. To guarantee that
+bootstrap-in-place and the first in-cluster MCO render match without falling
+back to unaccepted `spec.networking`, the candidate approach has the installer
+seed initial `status.networking.accepted` in the bootstrap `Infrastructure/cluster`
+manifest (matching how it populates `status.platformStatus`). A delayed CNO or
+an MCO restart before first reconciliation then preserves the booted networking,
+while later edits to `spec.networking` take effect only after CNO accepts them.
+Bootstrap has its own MCO manifest selection and installer copy step. Test it
+independently of steady-state templates. [Bootstrap renderer][bootstrap]
 
 ### Risks and Mitigations
 
@@ -439,19 +459,23 @@ control-plane node. Managed LB also consumes resources even with one backend.
 
 ## Open Questions
 
-- **API and networking:** Qualify site DNS with managed LB. Settle common
-  selector names, whether a provider-owned value is needed now, and whether
-  operators need ongoing health separately from rollout completion.
-- **MCO and CNO:** Identify the accepted policy's rendered target under
-  concurrent updates and no-op renders using existing MCO reporting. Establish
-  how CNO detects capable consumers during skew.
-- **Installer, MCO, and CNO:** Select the durable source for the installer's
-  resolved settings. Demonstrate whether one MCO target can enforce the VIP
-  checks before DNS publication across restart, or whether two targets are needed.
+- **API and networking:** Qualify site DNS with managed LB against HAProxy's
+  `api-int` startup check. Settle common selector names, whether a
+  `PlatformManaged` value is needed now, whether `status.networking` should use
+  the `accepted` wrapper or flat fields, and whether ongoing health needs a
+  separate `Available` condition. Coordinate shared fields with PR #2130.
+- **MCO and CNO:** Confirm the pool-annotation correlation mechanism for
+  concurrent updates and no-op renders using existing MCP status, establish how
+  CNO detects capable consumers during skew, and agree on steady-state probing.
+- **Installer, MCO, and CNO:** Confirm installer seeding of initial
+  `status.networking.accepted` for bootstrap-to-live continuity. Demonstrate
+  whether one MCO target (`corednsmonitor` local gating) can enforce VIP checks
+  before DNS publication across reboot, or whether a two-stage rollout is needed.
 - **Assisted and MCO:** Identify the supported dnsmasq variants and who retires
-  the installed MachineConfig. If the administrator must act, define the safe
-  point for that step in the cutover workflow. Qualify image-based
-  adoption and additional address families separately.
+  `50-master-dnsmasq-configuration` (without MCO back-reading user
+  MachineConfigs). If the administrator must act, define the safe point in the
+  cutover workflow. Qualify image-based adoption and additional address families
+  separately.
 
 ## Test Plan
 
@@ -485,9 +509,9 @@ documentation.
 
 ### Removing a deprecated feature
 
-At GA, begin the proposed three-minor-release adoption window for eligible
-producers and consumers. Review usage and migration evidence at its end. Field
-removal requires a separate API compatibility decision.
+This enhancement does not deprecate existing platform-specific networking
+fields. Any future consolidation or field removal requires consumer migration
+evidence and a separate API compatibility decision.
 
 ## Upgrade / Downgrade Strategy
 
@@ -518,8 +542,11 @@ condition reasons first. On rejection, correct or withdraw the pending request.
 On rollout failure, inspect ControllerConfig and the affected pool's target,
 current configuration, and degraded nodes. After rollout, inspect CoreDNS and
 resolver ownership, VIP advertisement, API TLS, and router traffic according to
-the failing check. Keep console access through recovery. Correct the cause and
-allow reconciliation to resume from the last accepted policy.
+the failing check. If an accepted VIP conflicts with another host on the site
+network, existing DNS stays active while `Ready` remains false; free the
+conflicting address on the site network so keepalived and reconciliation can
+complete. Keep console access through recovery. Correct the cause and allow
+reconciliation to resume from the last accepted policy.
 
 ## Infrastructure Needed
 
