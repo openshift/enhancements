@@ -220,10 +220,19 @@ not tested:
 * If etcd StatefulSet updates fail after a rollback, the preferred fix is to
   return to a release that supports expansion. It keeps the existing claim
   templates, so updates succeed again.
-* If the cluster has to stay on the older release, delete each etcd StatefulSet
-  that has claim templates with `kubectl delete statefulset <name> --cascade=orphan`.
+* If the cluster is not sharded and has to stay on the older release, delete the
+  `etcd` StatefulSet with `kubectl delete statefulset etcd --cascade=orphan`.
   Pods and PVCs are kept, and the older operator recreates the StatefulSet with
   the current size.
+* Do not delete shard StatefulSets. An operator that predates sharding does not
+  recreate them. For a sharded cluster, return to a release that supports
+  expansion.
+* Before rolling back the HyperShift Operator and CRDs, confirm that no
+  HostedCluster has a held size, that is, a size that differs from the one on its
+  HostedControlPlane. Wait for it to be applied first.
+* If they were already rolled back while a size was held, the older rules neither
+  accept it on the HostedControlPlane nor allow lowering it on the
+  HostedCluster. Roll the HyperShift Operator and CRDs forward again.
 
 ## Version Skew Strategy
 
@@ -243,8 +252,13 @@ fails or is slow. etcd keeps running on the existing volumes.
 
 * Check `EtcdVolumeSizeUpToDate` on the HostedCluster, then the PVC events in
   the control plane namespace and the CSI driver logs.
-* Disabling the gate stops further increases from being applied. It does not
-  shrink volumes already expanded.
+* Disabling the gate stops the HyperShift Operator from passing further
+  increases to the HostedControlPlane. It does not shrink volumes.
+* The control plane operator does not check the gate. It keeps retrying PVCs
+  toward a size already on the HostedControlPlane.
+* Pausing reconciliation with `pausedUntil` stops it from patching PVCs.
+  Neither action cancels a request already accepted on a PVC: the CSI driver
+  continues it.
 
 Recovering from a failed expansion:
 
