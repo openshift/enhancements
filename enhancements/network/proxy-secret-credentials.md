@@ -48,6 +48,7 @@ Today, authenticated proxy URLs (`http://user:pass@proxy:3128`) are stored in pl
 - A local authenticating proxy sidecar/agent.
 - External secret manager integration.
 - Proxy authentication schemes other than HTTP Basic (e.g. NTLM, Kerberos, Negotiate). Go's `net/http` and CRI-O only support Basic credentials embedded in the proxy URL.
+- Secret-backed credentials for the authentication-specific proxy override (`Authentication.spec.proxy` in `operator.openshift.io/v1`). The authentication stack uses the cluster-wide proxy configuration only when this override is omitted.
 - Distributing credentials to OLM-managed operators or user workloads. OLM keeps injecting the credential-free URLs from `Proxy.status`. Copying the Secret into operator namespaces would expose it to namespace admins, which defeats the purpose of this enhancement.
 
 ## Proposal
