@@ -12,7 +12,7 @@ approvers:
 api-approvers:
   - "@JoelSpeed"
 creation-date: 2026-12-10
-last-updated: 2026-12-10
+last-updated: 2026-12-13
 status: provisional
 tracking-link:
   - https://redhat.atlassian.net/browse/RFE-10155
@@ -52,7 +52,11 @@ the real size.
 
 ### Non-Goals
 
-* Decreasing the size, or migrating to another StorageClass.
+* Decreasing the size.
+* Migrating etcd to another StorageClass. This is out of scope here. It is tracked by
+  [RFE-9275](https://redhat.atlassian.net/browse/RFE-9275) and
+  [OCPSTRAT-3949](https://redhat.atlassian.net/browse/OCPSTRAT-3949), and will be proposed in a
+  separate enhancement that builds on this one.
 * Changing the etcd backend quota (8 GiB).
 * Resizing `EmptyDir` shards.
 
