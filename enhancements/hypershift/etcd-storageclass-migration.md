@@ -73,8 +73,9 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
 
 1. **API:** with the `EtcdStorageClassMigration` feature gate,
    `storageClassName` can be changed, or added when it was not set. It cannot be
-   removed. Without the gate it stays immutable, as it is today. The StorageClass
-   override of a PersistentVolume shard follows the same rules.
+   removed or set to an empty string. Without the gate it stays immutable, as it
+   is today. The StorageClass override of a shard that sets PersistentVolume
+   storage follows the same rules.
 2. **HyperShift Operator:** keeps the previous StorageClass on the
    HostedControlPlane unless the gate is enabled, the control plane operator image
    has the label
@@ -100,10 +101,12 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
    with the new StorageClass. The pods and PVCs keep running. The new
    StatefulSet adopts the pods and keeps using the PVCs.
 6. For each member whose PVC uses another StorageClass, highest ordinal first,
-   it deletes the member's PVC and pod, as `recover-etcd` does. The StatefulSet
-   creates both again, the PVC on the new StorageClass. The `reset-member` init
-   container finds no data, replaces the old member entry, and the member syncs
-   from its peers.
+   it deletes the member's PVC and pod, as `recover-etcd` does. A member that is
+   not ready goes first, because replacing it does not reduce availability. The
+   StatefulSet creates both again, the PVC on the new StorageClass. The
+   `reset-member` init container finds no data, replaces the old member entry,
+   and the member syncs from its peers. If the PVC was deleted but the pod was
+   not, the next pass deletes the pod.
 7. It moves to the next member only when the replaced one is ready.
 8. PersistentVolume shards migrate the same way, one StatefulSet at a time.
 9. `EtcdStorageClassUpToDate` becomes `True` once every PVC uses the new
@@ -116,9 +119,11 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
 
 A member is replaced only when every other member's pod is ready, no
 `etcd-recovery` Job exists in the control plane namespace, and
-reconciliation is not paused. The member itself may be unhealthy, so a member
-that stalled can be moved back. Progress is read from the StorageClass of each
-PVC, so a restart of the operator continues where it stopped.
+reconciliation is not paused. The member itself may be unhealthy, and goes
+first when it is, so a member that stalled can be moved back even after the
+members before it in the order have moved. Progress is read from the
+StorageClass of each PVC, so a restart of the operator continues where it
+stopped.
 
 Migration and etcd recovery cannot replace members at the same time:
 
@@ -178,7 +183,8 @@ No dependency on features excluded from OKE.
   The rule that it cannot be removed is not gated.
 * A shard's `storage` is immutable today. With the gate, only its
   `persistentVolume.storageClassName` can change. Shards without one follow the
-  main StorageClass.
+  main StorageClass. `storage` still cannot be added to a shard after creation,
+  so a shard created without it always follows the main StorageClass.
 * `volumeClaimTemplates` are immutable, so a StorageClass change recreates the
   StatefulSet before the normal apply. New PVCs get the size requested at that
   time.
@@ -306,7 +312,7 @@ running with at most one member down.
 * Pausing reconciliation with `pausedUntil` stops the migration between members.
 * To undo, set the previous StorageClass. Moved members are moved back the same
   way.
-* A shard that inherited the main StorageClass keeps an explicit override when
-  its own StorageClass is changed and then set back, because an override cannot
-  be removed. Later changes of the main StorageClass then do not reach that
+* A shard with `storage.type: PersistentVolume` but no StorageClass of its own
+  keeps an explicit override when its StorageClass is changed and then set back,
+  because an override cannot be removed. Later changes of the main StorageClass then do not reach that
   shard, and it has to be changed on its own.
