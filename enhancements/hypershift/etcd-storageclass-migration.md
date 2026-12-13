@@ -230,7 +230,12 @@ messages.
 * Failure tests: a StorageClass that cannot provision, a restart of the Control
   Plane Operator in the middle, and a sharded cluster.
 * Done so far: unit tests for both operators, and envtest suites for the
-  validation rules in both feature sets. Not yet tested on a cluster.
+  validation rules in both feature sets. On minikube, the migration code moved
+  a 3-member etcd StatefulSet built like the HyperShift one, with the same
+  `reset-member` script, between two StorageClasses. It covered an interrupted
+  and resumed run, a revert, and a StorageClass that cannot provision volumes.
+  A client writing every 0.5s saw no failed write, and the members' data
+  matched. Not yet tested with a real HostedCluster.
 
 ## Graduation Criteria
 
