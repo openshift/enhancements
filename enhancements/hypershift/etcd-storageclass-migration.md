@@ -1,0 +1,281 @@
+---
+title: etcd-storageclass-migration
+authors:
+  - "@roiblum1"
+reviewers:
+  - "@csrwng, for HCP lifecycle and API design"
+  - "@enxebre, for HyperShift architecture"
+  - "@ironcladlou, for etcd operations, member replacement and failure recovery"
+  - "@saschagrunert, for the API change"
+  - "@TomerKarniol, for consistency with etcd volume expansion"
+approvers:
+  - "@csrwng"
+api-approvers:
+  - "@JoelSpeed"
+creation-date: 2026-12-13
+last-updated: 2026-12-13
+status: provisional
+tracking-link:
+  - https://redhat.atlassian.net/browse/OCPSTRAT-3949
+  - https://redhat.atlassian.net/browse/RFE-9275
+see-also:
+  - "/enhancements/hypershift/etcd-sharding-by-resource-kind.md"
+  - "/enhancements/hypershift/hcp-etcd-backup-crd-for-oadp-integration.md"
+replaces: []
+superseded-by: []
+---
+
+# Migrating managed etcd to another StorageClass in Hosted Control Planes
+
+## Summary
+
+Allow `spec.etcd.managed.storage.persistentVolume.storageClassName` of an
+existing HostedCluster to be changed, and move etcd to the new StorageClass
+without recreating the cluster. The Control Plane Operator replaces the etcd
+members one at a time, as etcd recovery already does, so the hosted API stays
+available. This builds on etcd volume expansion
+([openshift/enhancements#2194](https://github.com/openshift/enhancements/pull/2194)).
+
+## Motivation
+
+The StorageClass can only be set when the cluster is created. Moving etcd to
+other storage today means restoring the cluster from a backup, with control
+plane downtime. Clusters need to move when a storage backend is retired, or to
+a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
+
+### User Stories
+
+* As a cluster administrator, I want to move the etcd of a running hosted
+  cluster to another StorageClass without a hosted API outage, so that I do not
+  have to recreate it.
+* As a service operator managing many hosted clusters, I want a status condition
+  for the migration so that I can monitor it and act on failures without reading
+  controller logs.
+
+### Goals
+
+* Change `storageClassName`, or set it for the first time, with etcd staying
+  available. At most one member is unavailable at any time.
+* Report progress and failure on the HostedCluster.
+* Do not change clusters whose `storageClassName` is not changed.
+
+### Non-Goals
+
+* Etcd with a single member: a single-replica control plane, or a shard with one
+  replica. See Open Questions.
+* Removing `storageClassName` to return to the default StorageClass. Name the
+  StorageClass explicitly instead.
+* Changing the volume size. That is etcd volume expansion, but both can be
+  changed together.
+* Unmanaged etcd and `EmptyDir` shards.
+
+## Proposal
+
+1. **API:** with the `EtcdStorageClassMigration` feature gate,
+   `storageClassName` can be changed, or added when it was not set. It cannot be
+   removed. Without the gate it stays immutable, as it is today. The StorageClass
+   override of a PersistentVolume shard follows the same rules.
+2. **HyperShift Operator:** keeps the previous StorageClass on the
+   HostedControlPlane unless the gate is enabled, the control plane operator image
+   has the label
+   `io.openshift.hypershift.control-plane-operator-supports-etcd-storageclass-migration`,
+   and that operator has finished rolling out. This is the hold-back of etcd
+   volume expansion.
+3. **Control Plane Operator:** recreates the etcd StatefulSet with the new
+   StorageClass and replaces the members one at a time.
+4. **Status:** a new `EtcdStorageClassUpToDate` condition.
+
+### Workflow Description
+
+1. The cluster administrator creates the target StorageClass, and optionally
+   takes an etcd backup.
+2. They set `storageClassName` on the HostedCluster.
+3. The HyperShift Operator propagates it once the conditions above hold.
+4. The Control Plane Operator checks that the StorageClass exists and that etcd
+   has more than one member. If not, nothing changes and the condition says why.
+5. It deletes the etcd StatefulSet with orphan propagation and creates it again
+   with the new StorageClass. The pods and PVCs keep running. The new
+   StatefulSet adopts the pods and keeps using the PVCs.
+6. For each member whose PVC uses another StorageClass, highest ordinal first,
+   it deletes the member's PVC and pod, as `recover-etcd` does. The StatefulSet
+   creates both again, the PVC on the new StorageClass. The `reset-member` init
+   container finds no data, replaces the old member entry, and the member syncs
+   from its peers.
+7. It moves to the next member only when the replaced one is healthy and has
+   caught up with the leader.
+8. PersistentVolume shards migrate the same way, one StatefulSet at a time.
+9. `EtcdStorageClassUpToDate` becomes `True`.
+
+A member is replaced only when every other member is healthy and its pod is
+ready, no `etcd-recovery` Job exists in the control plane namespace, and
+reconciliation is not paused. The member itself may be unhealthy, so a member
+that stalled can be moved back. Progress is read from the StorageClass of each
+PVC, so a restart of the operator continues where it stopped.
+
+| Status | Reason | Meaning |
+| --- | --- | --- |
+| True | AsExpected | Every etcd PVC uses the requested StorageClass |
+| False | Migrating | In progress; the message says how many members are done |
+| False | MigrationBlocked | A check or rule above is not met; nothing is changed |
+| False | MigrationStalled | A replaced member did not become healthy in time |
+| False | SingleMemberUnsupported | etcd has one member |
+| False | UnsupportedControlPlaneOperator | The release cannot migrate etcd storage |
+| False | FeatureGateDisabled | A new StorageClass is stored but the operator's gate is off |
+| Unknown | StatusUnknown | The PVCs or etcd health could not be read |
+
+### API Extensions
+
+No new CRDs, webhooks or finalizers. Validation rules and one condition change
+on HostedCluster and HostedControlPlane.
+
+### Topology Considerations
+
+#### Hypershift / Hosted Control Planes
+
+This change is specific to HyperShift. It runs in the management cluster and
+does not change guest cluster components.
+
+#### Standalone Clusters
+
+Not affected.
+
+#### Single-node Deployments or MicroShift
+
+Not affected.
+
+#### OpenShift Kubernetes Engine
+
+No dependency on features excluded from OKE.
+
+### Implementation Details/Notes/Constraints
+
+* Feature gate `EtcdStorageClassMigration`, part of `TechPreviewNoUpgrade`, with
+  an API-only inverse gate, `EtcdStorageClassImmutable`, for the current rules,
+  as for etcd volume expansion:
+
+  | Feature set | `EtcdStorageClassMigration` | `EtcdStorageClassImmutable` | `storageClassName` |
+  | --- | --- | --- | --- |
+  | Default | disabled | enabled | immutable |
+  | TechPreviewNoUpgrade | enabled | disabled | can be changed or added |
+
+  The rule that it cannot be removed is not gated.
+* A shard's `storage` is immutable today. With the gate, only its
+  `persistentVolume.storageClassName` can change. Shards without one follow the
+  main StorageClass.
+* `volumeClaimTemplates` are immutable, so a StorageClass change recreates the
+  StatefulSet before the normal apply. New PVCs get the size requested at that
+  time.
+* Deleting a pod directly bypasses the PodDisruptionBudget. The replacement
+  rules above do its job.
+* Old PersistentVolumes follow the reclaim policy of the old StorageClass.
+* The etcd client and health checks of `recover-etcd` move to a package shared
+  with the Control Plane Operator.
+* Implementation: not started. It will build on
+  https://github.com/openshift/hypershift/pull/10467.
+
+### Risks and Mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| Another member fails while a replaced member syncs, and quorum is lost | One member at a time, only when the others are healthy. The database is at most 8 GiB, so the window is short. A backup first is recommended |
+| The new volume cannot be provisioned | The member stalls with `MigrationStalled`. Setting the StorageClass back moves it back |
+| etcd recovery and the migration act at the same time | The migration waits while the `etcd-recovery` Job exists. A member that recovery recreates uses the new StorageClass |
+| A pod dies while the StatefulSet is being recreated | Its recreation is delayed until the StatefulSet exists again |
+| Rollback during a migration | See Upgrade / Downgrade Strategy |
+
+Security review: TBD. The Control Plane Operator deletes and recreates the etcd
+StatefulSet, and deletes etcd pods and PVCs, in the control plane namespace. It
+already has these permissions. UX review: API reviewers, for the condition and
+messages.
+
+### Drawbacks
+
+* A field of a GA API that was immutable becomes mutable once the gate is enabled.
+* While a replaced member syncs, etcd cannot tolerate another failure, as during
+  a rolling update.
+* The Control Plane Operator gains a multi-step operation.
+
+## Alternatives (Not Implemented)
+
+* **Restore from a backup:** works today, but the hosted API is down.
+* **Add a member on the new storage before removing one:** keeps the fault
+  tolerance, but the StatefulSet, the discovery service and `reset-member`
+  assume fixed member names.
+* **A migration Job, like `recover-etcd`:** recreating the StatefulSet has to be
+  coordinated with its apply, which the Control Plane Operator owns.
+* **Cloning volumes into the new StorageClass:** not supported across
+  provisioners.
+
+## Open Questions
+
+1. Single-member etcd: replacing its only member loses the data. Temporarily
+   scaling to three members has no downtime but needs room for two more pods.
+   Copying the data to a new volume is simpler but stops etcd. Decide before GA.
+2. How far behind the leader may a replaced member be before the next one is
+   replaced?
+
+## Test Plan
+
+* Unit tests for the choice of the next member and the replacement rules, and
+  envtest suites for the validation rules.
+* An e2e test that migrates a highly available cluster and checks that the
+  hosted API stays available and the data is intact. It needs the feature gate,
+  so it needs a tech preview CI lane.
+* Failure tests: a StorageClass that cannot provision, a restart of the Control
+  Plane Operator in the middle, and a sharded cluster.
+* Done so far: none.
+
+## Graduation Criteria
+
+### Dev Preview -> Tech Preview
+
+* Migration works end to end with the feature gate enabled.
+* User documentation and unit and envtest coverage.
+
+### Tech Preview -> GA
+
+* The e2e test runs regularly on at least AWS and one on-premises platform.
+* Single-member etcd is decided.
+* Upgrade and rollback behavior tested and documented.
+* openshift-docs updated.
+
+### Removing a deprecated feature
+
+Not applicable.
+
+## Upgrade / Downgrade Strategy
+
+**Upgrade:** no action is needed. Existing clusters keep their StorageClass.
+
+**Downgrade.** These come from reading the code and are not tested:
+
+* *Control Plane Operator rolled back during a migration:* the StatefulSet
+  already has the new StorageClass, which the older operator also renders, so
+  its updates succeed. It does not replace members, so the rest stay on the old
+  StorageClass until the newer operator returns.
+* *HyperShift Operator and CRDs rolled back while a StorageClass is held:* the
+  same rule as for etcd volume expansion. Restore the gate and a supporting
+  Control Plane Operator, and wait for the StorageClass to reach the
+  HostedControlPlane, before rolling back. If already rolled back, roll forward
+  again.
+
+## Version Skew Strategy
+
+A newer HyperShift Operator with an older Control Plane Operator keeps the
+previous StorageClass and reports `UnsupportedControlPlaneOperator`. During a
+rollout the StorageClass is held until the new operator is the only one running.
+
+## Operational Aspects of API Extensions
+
+No webhooks or aggregated API servers, so no new SLIs. Failure modes: the
+StorageClass cannot provision, or the CSI driver fails or is slow. etcd keeps
+running with at most one member down.
+
+## Support Procedures
+
+* Check `EtcdStorageClassUpToDate` on the HostedCluster.
+* See which members are done:
+  `oc get pvc -n <control-plane-namespace> -o custom-columns=NAME:.metadata.name,CLASS:.spec.storageClassName`
+* Pausing reconciliation with `pausedUntil` stops the migration between members.
+* To undo, set the previous StorageClass. Moved members are moved back the same
+  way.
