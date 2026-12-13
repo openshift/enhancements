@@ -175,8 +175,8 @@ No dependency on features excluded from OKE.
   member's own endpoint, so the Control Plane Operator needs no etcd client.
 * The HyperShift Operator gets `get` on `storageclasses` for the StorageClass
   check.
-* Implementation: a prototype on top of
-  https://github.com/openshift/hypershift/pull/10467, not yet proposed.
+* Implementation: https://github.com/openshift/hypershift/pull/10604, a draft
+  stacked on https://github.com/openshift/hypershift/pull/10467.
 
 ### Risks and Mitigations
 
