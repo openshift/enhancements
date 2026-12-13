@@ -233,7 +233,10 @@ not tested:
   expansion.
 * Before rolling back the HyperShift Operator and CRDs, confirm that no
   HostedCluster has a held size, that is, a size that differs from the one on its
-  HostedControlPlane. Wait for it to be applied first.
+  HostedControlPlane. A held size is applied only when the
+  `EtcdVolumeExpansion` gate is enabled and a control plane operator that
+  supports expansion has rolled out, so restore both first. Restoring them
+  applies the held increase. Then wait for it to be applied.
 * If they were already rolled back while a size was held, the older rules neither
   accept it on the HostedControlPlane nor allow lowering it on the
   HostedCluster. Roll the HyperShift Operator and CRDs forward again.
