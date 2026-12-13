@@ -79,8 +79,10 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
    HostedControlPlane unless the gate is enabled, the control plane operator image
    has the label
    `io.openshift.hypershift.control-plane-operator-supports-etcd-storageclass-migration`,
-   and that operator has finished rolling out. This is the hold-back of etcd
-   volume expansion.
+   that operator has finished rolling out, and the StorageClass exists on the
+   management cluster. This is the hold-back of etcd volume expansion, plus the
+   StorageClass check, which needs cluster-scoped read access that only the
+   HyperShift Operator has.
 3. **Control Plane Operator:** recreates the etcd StatefulSet with the new
    StorageClass and replaces the members one at a time.
 4. **Status:** a new `EtcdStorageClassUpToDate` condition.
@@ -90,9 +92,10 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
 1. The cluster administrator creates the target StorageClass, and optionally
    takes an etcd backup.
 2. They set `storageClassName` on the HostedCluster.
-3. The HyperShift Operator propagates it once the conditions above hold.
-4. The Control Plane Operator checks that the StorageClass exists and that etcd
-   has more than one member. If not, nothing changes and the condition says why.
+3. The HyperShift Operator propagates it once the conditions above hold,
+   including that the StorageClass exists. Until then the condition says why.
+4. The Control Plane Operator checks that etcd has more than one member. If not,
+   nothing changes and the condition says why.
 5. It deletes the etcd StatefulSet with orphan propagation and creates it again
    with the new StorageClass. The pods and PVCs keep running. The new
    StatefulSet adopts the pods and keeps using the PVCs.
@@ -101,13 +104,12 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
    creates both again, the PVC on the new StorageClass. The `reset-member` init
    container finds no data, replaces the old member entry, and the member syncs
    from its peers.
-7. It moves to the next member only when the replaced one is healthy and has
-   caught up with the leader.
+7. It moves to the next member only when the replaced one is ready.
 8. PersistentVolume shards migrate the same way, one StatefulSet at a time.
 9. `EtcdStorageClassUpToDate` becomes `True`.
 
-A member is replaced only when every other member is healthy and its pod is
-ready, no `etcd-recovery` Job exists in the control plane namespace, and
+A member is replaced only when every other member's pod is ready, no
+`etcd-recovery` Job exists in the control plane namespace, and
 reconciliation is not paused. The member itself may be unhealthy, so a member
 that stalled can be moved back. Progress is read from the StorageClass of each
 PVC, so a restart of the operator continues where it stopped.
@@ -168,10 +170,13 @@ No dependency on features excluded from OKE.
 * Deleting a pod directly bypasses the PodDisruptionBudget. The replacement
   rules above do its job.
 * Old PersistentVolumes follow the reclaim policy of the old StorageClass.
-* The etcd client and health checks of `recover-etcd` move to a package shared
-  with the Control Plane Operator.
-* Implementation: not started. It will build on
-  https://github.com/openshift/hypershift/pull/10467.
+* A member counts as healthy when its pod is ready. The etcd pod's readiness
+  probe is served by the `cluster-etcd-operator readyz` sidecar, which checks the
+  member's own endpoint, so the Control Plane Operator needs no etcd client.
+* The HyperShift Operator gets `get` on `storageclasses` for the StorageClass
+  check.
+* Implementation: a prototype on top of
+  https://github.com/openshift/hypershift/pull/10467, not yet proposed.
 
 ### Risks and Mitigations
 
@@ -211,8 +216,9 @@ messages.
 1. Single-member etcd: replacing its only member loses the data. Temporarily
    scaling to three members has no downtime but needs room for two more pods.
    Copying the data to a new volume is simpler but stops etcd. Decide before GA.
-2. How far behind the leader may a replaced member be before the next one is
-   replaced?
+2. Does pod readiness prove that a replaced member has caught up with the
+   leader, or should the Control Plane Operator also compare the member's applied
+   index with the leader's before replacing the next member?
 
 ## Test Plan
 
@@ -223,7 +229,8 @@ messages.
   so it needs a tech preview CI lane.
 * Failure tests: a StorageClass that cannot provision, a restart of the Control
   Plane Operator in the middle, and a sharded cluster.
-* Done so far: none.
+* Done so far: unit tests for both operators, and envtest suites for the
+  validation rules in both feature sets. Not yet tested on a cluster.
 
 ## Graduation Criteria
 
