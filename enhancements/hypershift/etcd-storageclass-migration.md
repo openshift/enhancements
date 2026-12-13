@@ -106,7 +106,13 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
    from its peers.
 7. It moves to the next member only when the replaced one is ready.
 8. PersistentVolume shards migrate the same way, one StatefulSet at a time.
-9. `EtcdStorageClassUpToDate` becomes `True`.
+9. `EtcdStorageClassUpToDate` becomes `True` once every PVC uses the new
+   StorageClass and the replaced members are ready. A last member that is not
+   ready keeps it `False`, and after 20 minutes it reports `MigrationStalled`.
+   The condition itself records that a migration is running, so this also holds
+   after a restart of the Control Plane Operator. Outside a migration, an etcd
+   member that is not ready does not change the condition; `EtcdAvailable`
+   reports it.
 
 A member is replaced only when every other member's pod is ready, no
 `etcd-recovery` Job exists in the control plane namespace, and
@@ -114,12 +120,21 @@ reconciliation is not paused. The member itself may be unhealthy, so a member
 that stalled can be moved back. Progress is read from the StorageClass of each
 PVC, so a restart of the operator continues where it stopped.
 
+Migration and etcd recovery cannot replace members at the same time:
+
+* The migration replaces no member while the `etcd-recovery` Job exists or
+  another member is not ready.
+* `recover-etcd` only replaces a member when it is the only unhealthy one, so it
+  does nothing while a member that the migration replaced is still syncing.
+* Recovery runs in the HyperShift Operator's reconcile, which stops while
+  reconciliation is paused.
+
 | Status | Reason | Meaning |
 | --- | --- | --- |
-| True | AsExpected | Every etcd PVC uses the requested StorageClass |
+| True | AsExpected | Every etcd PVC uses the requested StorageClass, and the replaced members are ready |
 | False | Migrating | In progress; the message says how many members are done |
 | False | MigrationBlocked | A check or rule above is not met; nothing is changed |
-| False | MigrationStalled | A replaced member did not become healthy in time |
+| False | MigrationStalled | A replaced member is not ready 20 minutes after it was created |
 | False | SingleMemberUnsupported | etcd has one member |
 | False | UnsupportedControlPlaneOperator | The release cannot migrate etcd storage |
 | False | FeatureGateDisabled | A new StorageClass is stored but the operator's gate is off |
@@ -184,7 +199,7 @@ No dependency on features excluded from OKE.
 | --- | --- |
 | Another member fails while a replaced member syncs, and quorum is lost | One member at a time, only when the others are healthy. The database is at most 8 GiB, so the window is short. A backup first is recommended |
 | The new volume cannot be provisioned | The member stalls with `MigrationStalled`. Setting the StorageClass back moves it back |
-| etcd recovery and the migration act at the same time | The migration waits while the `etcd-recovery` Job exists. A member that recovery recreates uses the new StorageClass |
+| etcd recovery and the migration act at the same time | They exclude each other, see Workflow Description. A member that recovery recreates uses the new StorageClass |
 | A pod dies while the StatefulSet is being recreated | Its recreation is delayed until the StatefulSet exists again |
 | Rollback during a migration | See Upgrade / Downgrade Strategy |
 
@@ -291,3 +306,7 @@ running with at most one member down.
 * Pausing reconciliation with `pausedUntil` stops the migration between members.
 * To undo, set the previous StorageClass. Moved members are moved back the same
   way.
+* A shard that inherited the main StorageClass keeps an explicit override when
+  its own StorageClass is changed and then set back, because an override cannot
+  be removed. Later changes of the main StorageClass then do not reach that
+  shard, and it has to be changed on its own.
