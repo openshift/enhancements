@@ -72,9 +72,12 @@ requires a CNAME record in the customer-side zone redirecting the ACME challenge
 record. That CNAME and the zone around it are both tamperable by the customer, and
 when they break, certificate issuance fails in ways that end up as support cases.
 
-With `None`, no platform-owned workload runs in the data plane, the support
-responsibility boundary is crisp, and the platform stops SLO-ing a workload whose
-traffic it does not control.
+With `None`, the platform stops deploying and SLO-ing the default router workload in
+the customer's data plane. This removes the default router specifically; other
+platform-deployed workloads (for example, platform monitoring or the image registry on
+worker nodes in some managed offerings) are unaffected by this policy. The support
+responsibility boundary for ingress traffic is crisp, and the platform no longer
+carries an SLO for a workload whose traffic it does not control.
 
 ### Cost rationale
 
