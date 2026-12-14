@@ -51,12 +51,26 @@ The default router no longer serves a platform need.
 
 ### Managed platform support rationale
 
-In managed HostedCluster offerings (ROSA HCP, ARO HCP, GCP HCP), a platform-deployed
-router in the customer's data plane blurs the support boundary. The router terminates
-arbitrary customer routes, yet the platform carries its SLO and every customer-side
-route incident becomes a platform escalation. With `None`, no platform-owned workload
-runs in the data plane, the support responsibility boundary is crisp, and the platform
-stops SLO-ing a workload whose traffic it does not control.
+In managed HostedCluster offerings (ROSA HCP, ARO HCP, GCP HCP), the default
+IngressController is a workload that runs on the customer side, with both cloud
+resources and Kubernetes resources. The customer can tamper with those resources and
+thereby impact the support level of the cluster.
+
+Managed platform SREs aim at having zero access to the customer side, which makes
+supporting a customer-side, platform-owned workload hard in practice. The platform
+cannot inspect or fix the router's environment without crossing into the customer's
+account and cluster, which is exactly the access the operating model tries to avoid.
+
+The default serving certificate is the sharpest example. The platform manages it, but
+cert-manager on the platform side has no access to each customer-side DNS zone. It
+answers the Let's Encrypt DNS-01 challenge on a central platform zone instead, which
+requires a CNAME record in the customer-side zone redirecting the ACME challenge
+record. That CNAME and the zone around it are both tamperable by the customer, and
+when they break, certificate issuance fails in ways that end up as support cases.
+
+With `None`, no platform-owned workload runs in the data plane, the support
+responsibility boundary is crisp, and the platform stops SLO-ing a workload whose
+traffic it does not control.
 
 ### Cost rationale
 
