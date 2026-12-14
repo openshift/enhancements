@@ -418,6 +418,14 @@ Section not required until targeted at a release. Initial direction:
 * Documentation in openshift-docs for the field and its semantics.
 * No unresolved escalations attributable to the policy default.
 
+### Removing a deprecated feature
+
+Not applicable. This enhancement adds a new opt-in policy; it does not deprecate an
+existing feature. If the `None` policy were ever deprecated in the future, removal
+would follow the standard deprecation policy: announce the deprecation and support
+policy, then remove the field after the announced window, with `Deployed` remaining
+the default throughout.
+
 ## Upgrade / Downgrade Strategy
 
 * Upgrade: existing clusters have the field unset, which is treated as `Deployed`;
