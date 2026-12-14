@@ -159,7 +159,11 @@ platform-owned routes.
    default IngressController.
 4. No router pods and no cloud load balancer are created for the default controller.
    The customer sees a cluster with working console (via the control plane) and OAuth,
-   and no platform-owned route endpoints.
+   and no platform-owned route endpoints. This step depends on the console decoupling:
+   the console-operator runs without ingress (openshift/console-operator#1182, landed)
+   and HyperShift removes the Ingress↔Console capability coupling
+   (openshift/hypershift#8933, open at the time of writing). Managed offerings must
+   only select `None` on releases that include both changes.
 5. If the customer needs routes, they create their own IngressController. On GCP,
    `*.apps` Cloud DNS records are published for any IngressController using the
    ingress service account, independent of the default router.
@@ -176,7 +180,21 @@ Transition attempts:
 This enhancement modifies the HyperShift HostedCluster and HostedControlPlane APIs by
 adding `spec.operatorConfiguration.ingressOperator.defaultIngressControllerPolicy`
 (string enum, `Deployed` or `None`, default `Deployed`). A CEL transition rule on
-HostedClusterSpec and HostedControlPlaneSpec enforces the one-way transition.
+HostedClusterSpec and HostedControlPlaneSpec enforces the one-way transition:
+
+```go
+// +kubebuilder:validation:XValidation:rule="self.?operatorConfiguration.?ingressOperator.?defaultIngressControllerPolicy.orValue('Deployed') != 'None' || oldSelf.?operatorConfiguration.?ingressOperator.?defaultIngressControllerPolicy.orValue('Deployed') == 'None'",message="defaultIngressControllerPolicy cannot change to None once Deployed; it may only change from None to Deployed"
+type HostedClusterSpec struct { ... }
+```
+
+The rule is scoped to `spec`, not to the optional field. On updates `oldSelf` is the
+old spec object, which is required and therefore always present; a missing policy in
+either spec is read as `Deployed` through `orValue`. Because the rule is scoped to the
+always-present `spec` (not the optional field), it is evaluated on every update
+without `optionalOldSelf`, and it is not evaluated on create, so creating a cluster
+with `None` is allowed while an unset-to-`None` update is rejected. This is covered by
+envtest cases for create-with-None, unset/Deployed-to-None (rejected), and
+None-to-Deployed.
 
 No new CRDs, webhooks, aggregated apiservers, or finalizers are added. The CEL rule is
 a schema-level validation enforced by the API server, consistent with existing
@@ -263,8 +281,10 @@ consume the HyperShift HostedCluster API.
 
 * **Customers on managed offerings lose the default console route.** Mitigation: the
   console is served via the control plane and does not need the default router
-  (console-operator#1182, hypershift#8933). The policy is opt-in at cluster creation;
-  managed offerings choose it deliberately.
+  (console-operator#1182, hypershift#8933). Both changes must have landed in the
+  target release before a managed offering sets `None`; the managed-offering test
+  plan keeps console and OAuth access on a `None` cluster as a release gate. The
+  policy is opt-in at cluster creation; managed offerings choose it deliberately.
 * **Customer routes silently stop working on transition.** Mitigation: the one-way
   CEL rule makes Deployed/Unset to None impossible at the API server.
 * **Confusion between capability and policy.** Mitigation: the policy only governs the
@@ -359,16 +379,29 @@ Section not required until targeted at a release. Initial direction:
   coordinated so that `None` clusters are understood before the field disappears;
   CVO does not delete resources that no longer exist in the target version, so the
   absence of the default IngressController persists until reconciliation re-creates it.
-* The one-way CEL rule is enforced by the API server on both upgrade and downgrade
-  paths; downgrade does not weaken the transition guarantee for existing objects.
+* The one-way CEL rule is NOT enforced on the downgrade path: the older CRD schema
+  contains neither the field nor the rule. Any write through the older schema prunes
+  `defaultIngressControllerPolicy` (structural schema pruning of unknown fields), so a
+  `None` cluster silently reverts to unset (i.e. `Deployed`) on the next full write.
+  After re-upgrading, the transition rule rejects setting the policy back to `None`,
+  and HCCO reconciles a default IngressController again. The only way back to `None`
+  is recreating the HostedCluster. Managed offerings must gate rollback for `None`
+  clusters accordingly and treat a downgrade as a one-way loss of the policy.
 
 ## Version Skew Strategy
 
 * The field is additive and optional; older HyperShift operators that do not know the
-  field ignore it. During skew, a `None` cluster reconciled by an older operator would
-  get a default IngressController created, which is the safe direction (capability
+  field ignore it. During skew, a `None` cluster reconciled by an older HCCO would get
+  a default IngressController created, which is the safe direction (capability
   preserved) but not the desired one. Managed offerings must not set `None` until the
-  operator in the management cluster supports the field.
+  HCCO version that reconciles the cluster — the component that creates the default
+  IngressController — supports the policy; gating on the management-cluster operator
+  version alone is not sufficient.
+* Recovery from this skew: once a policy-aware HCCO reconciles the cluster (policy
+  `None`), the stale default IngressController created during the skew can be deleted
+  (day-2, e.g. by offering automation); HCCO does not recreate it, because the whole
+  default-IngressController reconciliation is skipped when the policy is `None`. The
+  policy itself never removes an existing controller.
 * No node-side or kubelet changes are involved.
 
 ## Operational Aspects of API Extensions
