@@ -239,11 +239,12 @@ consume the HyperShift HostedCluster API.
 ### Implementation Details/Notes/Constraints
 
 * Reference implementation: [openshift/hypershift#10554](https://github.com/openshift/hypershift/pull/10554)
-  (open). That PR currently implements the knob as a boolean
-  `disableDefaultIngressController` on `IngressOperatorSpec` with the same semantics
-  (creation-time decision, one-way CEL transition). The enum shape proposed here is
-  the API this enhancement standardizes on; the field name and type in the PR should
-  be aligned with this document during review. See Open Questions.
+  (open). The PR implements this proposal's enum,
+  `defaultIngressControllerPolicy` (`Deployed`/`None`, default `Deployed`), on
+  `IngressOperatorSpec`, with the semantics described here (creation-time
+  decision, one-way CEL transition, server-side defaulting). An earlier
+  revision of the PR used a boolean `disableDefaultIngressController`; it was
+  replaced with the enum during review (see Alternatives).
 * Design spike: [GCP-1577](https://redhat.atlassian.net/browse/GCP-1577).
 * The field lives on `IngressOperatorSpec` and propagates HostedCluster to
   HostedControlPlane via the existing deep copy of `OperatorConfiguration`. No extra
@@ -271,8 +272,6 @@ consume the HyperShift HostedCluster API.
   IngressControllers can exist at all. Documentation and API comments must say so.
 * **Load balancer orphaning.** Mitigation: skipping creation also skips the resources
   that only serve the default IngressController; existing clusters are unaffected.
-* **API review friction on the enum shape.** Mitigation: API approver assigned up
-  front; the boolean-vs-enum question is called out in Open Questions.
 
 UX review: managed-offering UX (cluster creation flows in ROSA/ARO/GCP consoles and
 CLIs) is owned by the respective offering teams; they are expected reviewers.
@@ -292,12 +291,11 @@ workload. Security review can ride the normal HyperShift API review.
 
 ## Alternatives (Not Implemented)
 
-* **Boolean `disableDefaultIngressController`.** This is what hypershift#10554
-  currently implements. It is minimal, but a string enum (`Deployed`/`None`)
+* **Boolean `disableDefaultIngressController`.** The reference implementation was
+  initially written this way. It is minimal, but a string enum (`Deployed`/`None`)
   generalizes better: future policies (for example, a platform-managed non-default
-  router) can be added without another field, and the unset-as-default semantics are
-  explicit. The boolean is acceptable as a stepping stone; the enum is preferred for
-  the API this enhancement proposes.
+  router) can be added without another field, and the default is explicit. The PR was
+  aligned to the enum during review.
 * **Reuse the Ingress capability (disable Ingress entirely).** Rejected: that removes
   the customer's ability to create IngressControllers and DNS publishing, which is not
   the goal. The console also needs the capability decoupled from ingress.
@@ -311,15 +309,11 @@ workload. Security review can ride the normal HyperShift API review.
 
 ## Open Questions
 
-1. Should the API ship as the `defaultIngressControllerPolicy` enum proposed here, or
-   as the boolean `disableDefaultIngressController` currently in hypershift#10554?
-   The enum is preferred for extensibility; aligning the PR to this document is
-   expected during review.
-2. Should `None` require the Ingress capability to be enabled, or be allowed with the
+1. Should `None` require the Ingress capability to be enabled, or be allowed with the
    capability disabled (a fully ingress-less cluster)? The current design allows both.
-3. Do managed offerings want a fleet-level default (for example, a fleet-wide
+2. Do managed offerings want a fleet-level default (for example, a fleet-wide
    `None`), or is per-cluster creation-time configuration sufficient?
-4. Should the KubeVirt passthrough route behavior be configurable independently of the
+3. Should the KubeVirt passthrough route behavior be configurable independently of the
    default IngressController policy?
 
 ## Test Plan
