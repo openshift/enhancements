@@ -47,7 +47,11 @@ Console decoupling unblocks removing it. The console-operator runs without ingre
 ([openshift/console-operator#1182](https://github.com/openshift/console-operator/pull/1182)),
 and HyperShift is removing the Ingress-Console capability coupling
 ([openshift/hypershift#8933](https://github.com/openshift/hypershift/pull/8933)).
-The default router no longer serves a platform need.
+A related enhancement proposes running the console on the control-plane side
+([openshift/enhancements#2188](https://github.com/openshift/enhancements/pull/2188)),
+for the same SLO-ownership and zero-worker reasons. The default router no longer
+serves a platform need, and its value is likely to shrink further as Gateway API
+adoption grows.
 
 ### Managed platform support rationale
 
@@ -180,7 +184,12 @@ platform-owned routes.
    only select `None` on releases that include both changes.
 5. If the customer needs routes, they create their own IngressController. On GCP,
    `*.apps` Cloud DNS records are published for any IngressController using the
-   ingress service account, independent of the default router.
+   ingress service account, independent of the default router. Data flows are the
+   same as today's ROSA-style managed ingress (DNS delegation to a customer-side
+   zone, ACME redirect CNAME for the serving cert, customer-side kube and cloud
+   resources); the difference is that no control-plane-side support is expected
+   for a workload running on the customer side. Customers who prefer it can use
+   Gateway API instead of the Ingress API; that is a customer-side decision.
 
 Transition attempts:
 
@@ -343,12 +352,34 @@ workload. Security review can ride the normal HyperShift API review.
 
 ## Open Questions
 
-1. Should `None` require the Ingress capability to be enabled, or be allowed with the
+1. Should the API ship as the `defaultIngressControllerPolicy` enum proposed here, or
+   as the boolean `disableDefaultIngressController` currently in hypershift#10554?
+   A boolean risks becoming permanent API cruft once a third mode is plausible; a
+   string enum avoids that, at the cost of more design up front. Dan Mace suggested
+   considering a `HostedIngressPolicy={Managed,Unmanaged,...}`-style shape during the
+   upstream discussion; the two-valued enum here is the minimal form of that idea.
+   Naming (`Deployed`/`None` vs `Managed`/`Unmanaged`) is open for review.
+2. Should `None` require the Ingress capability to be enabled, or be allowed with the
    capability disabled (a fully ingress-less cluster)? The current design allows both.
-2. Do managed offerings want a fleet-level default (for example, a fleet-wide
-   `None`), or is per-cluster creation-time configuration sufficient?
-3. Should the KubeVirt passthrough route behavior be configurable independently of the
-   default IngressController policy?
+3. Do managed offerings want a fleet-level default (for example, a fleet-wide
+   `None`), or is per-cluster creation-time configuration sufficient? Each platform
+   chooses its own default; plausible cases are default-off, default-on, and
+   default-customer-choice.
+4. Should the KubeVirt passthrough route behavior be configurable independently of the
+   default IngressController policy? There are known couplings to the default
+   controller in tests and in KubeVirt behavior.
+5. What is HyperShift's contract and behavior when running with a `None` policy on
+   each supported platform, and is running indefinitely with no default controller a
+   valid steady state? How do hosted cluster availability semantics change (for
+   example, does the Available condition stop taking hosted ingress into account)?
+6. Which interactions with the existing ingress and console capabilities APIs, the
+   publishing strategy, and DNS APIs need to be specified? Several related fields are
+   already immutable; the exact conditions under which a currently-'managed' default
+   ingress may transition to `None`, and what the behavior is, need to be spelled out.
+7. If a policy value such as `Unmanaged` is ever added for customer-supplied ingress,
+   does HyperShift still promise a managed ingress domain setup and serving cert, and
+   how is that expressed in hosted cluster status? (Not proposed now; noted so the
+   enum shape does not preclude it.)
 
 ## Test Plan
 
