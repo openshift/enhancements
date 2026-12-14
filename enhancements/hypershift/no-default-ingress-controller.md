@@ -358,7 +358,7 @@ workload. Security review can ride the normal HyperShift API review.
 1. Should the API ship as the `defaultIngressControllerPolicy` enum proposed here, or
    as the boolean `disableDefaultIngressController` currently in hypershift#10554?
    A boolean risks becoming permanent API cruft once a third mode is plausible; a
-   string enum avoids that, at the cost of more design up front. Dan Mace suggested
+   string enum avoids that, at the cost of more design up front. @ironcladlou suggested
    considering a `HostedIngressPolicy={Managed,Unmanaged,...}`-style shape during the
    upstream discussion; the two-valued enum here is the minimal form of that idea.
    Naming (`Deployed`/`None` vs `Managed`/`Unmanaged`) is open for review.
