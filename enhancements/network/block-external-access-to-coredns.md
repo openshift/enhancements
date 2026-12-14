@@ -4,12 +4,13 @@ authors:
   - "@emy"
 reviewers:
   - "@cybertron"
+  - "@danwinship"
 approvers:
   - TBD
 api-approvers:
   - TBD
 creation-date: 2026-03-25
-last-updated: 2026-06-01
+last-updated: 2026-12-07
 status: provisional
 tracking-link:
   - https://redhat.atlassian.net/browse/OPNET-679
@@ -24,17 +25,18 @@ running on bare metal OpenShift cluster nodes. On bare metal deployments,
 CoreDNS runs on the host network namespace to provide DNS resolution for
 the host operating system. These instances can be exposed to external
 networks depending on the network topology and firewall configuration. The
-feature follows a secure-by-default approach: when the
-BlockExternalDNSAccess feature gate is enabled, external access is
-automatically blocked unless explicitly allowed.
+feature is **opt-in**: blocking is off by default (external access is
+unchanged), and a cluster administrator explicitly enables blocking by
+setting `externalDNSAccessPolicy: Deny` in the Infrastructure object.
 
 This enhancement is **specific to bare metal nodes** and does NOT involve
 the cluster DNS Operator. The implementation adds firewall rule management
 to the `coredns-monitor` container in `openshift/baremetal-runtimecfg`,
 following the proven pattern established by `haproxy-monitor` for managing
 nftables rules on bare metal nodes. Configuration is controlled via a new
-`externalDNSAccessPolicy` field in the Infrastructure object's
-`BareMetalPlatformSpec`.
+`externalDNSAccessPolicy` field in the Infrastructure object (set by
+administrators in `BareMetalPlatformSpec` and reconciled into
+`BareMetalPlatformStatus`, which is what `coredns-monitor` reads).
 
 This security hardening measure prevents unauthorized external entities
 from querying on-prem DNS, mitigates DNS amplification/reflection attacks,
@@ -74,38 +76,35 @@ the cluster.
 ### User Stories
 
 * As a **cluster administrator**, I want to prevent external access to the
-  on-prem CoreDNS instances running on my cluster nodes so that I can
-  reduce the attack surface of my OpenShift cluster and comply with
-  security policies that require DNS isolation.
+  on-prem CoreDNS instances running on my cluster nodes, enforced
+  cluster-wide without per-node configuration, so that I can reduce the attack
+  surface of my OpenShift cluster and comply with security policies that
+  require DNS isolation.
 
 * As a **cluster administrator**, I want the option to allow external
-  access to on-prem CoreDNS when required (e.g., for external monitoring
-  systems) so that I can balance security hardening with operational needs.
+  access to on-prem CoreDNS when a specific use case requires it (most
+  commonly external monitoring that queries the host CoreDNS), so that I can
+  balance security hardening with operational needs.
 
-* As a **platform team member** managing multi-tenant OpenShift
-  environments, I want to enforce DNS access control for on-prem
-  CoreDNS at the platform level so that I can provide security hardening by
-  default without requiring individual tenant or node-level configuration.
-
-* As a **cluster administrator**, I want the system to be monitored and
-  remediated at scale so that any configuration drift or firewall rule
-  violations related to on-prem CoreDNS access control are
-  automatically detected and corrected.
+* As a **cluster administrator**, I want the access-control rules to be
+  reconciled continuously at the node level so that any configuration drift
+  or manual firewall changes are automatically detected and corrected.
 
 ### Goals
 
-* Provide secure-by-default protection for **bare metal deployments**:
-  block external access to on-prem CoreDNS instances running on bare metal
-  nodes automatically when the feature gate is enabled
-* Prevent external entities from querying on-prem CoreDNS instances on
-  bare metal nodes by default
+* Provide an **opt-in** mechanism for **bare metal deployments** to block
+  external access to on-prem CoreDNS instances running on bare metal nodes,
+  enabled by the administrator via the Infrastructure object
+* Give administrators a way to prevent external entities from querying
+  on-prem CoreDNS instances on bare metal nodes when they choose to
 * Provide security hardening against DNS-based attacks (amplification,
   reflection, reconnaissance) targeting host-level CoreDNS on bare metal
   infrastructure
 * Reduce the risk of data exfiltration through DNS queries to on-prem
   CoreDNS on bare metal nodes
-* Ensure DNS queries to on-prem CoreDNS can only originate from localhost
-  by default (unless explicitly allowed via configuration)
+* Ensure that, when blocking is active, DNS queries to on-prem CoreDNS can
+  only originate from localhost and the node's own host IP (unless explicitly
+  allowed via configuration)
 * Provide a simple configuration toggle (`externalDNSAccessPolicy` in the
   Infrastructure object) to allow external access when required (e.g., for
   monitoring) without involving the DNS Operator
@@ -124,12 +123,14 @@ the cluster.
 
 ## Proposal
 
-This enhancement proposes to block external access to CoreDNS running on
-bare metal nodes by default. When the BlockExternalDNSAccess feature gate
-is enabled (initially Tech Preview), external access is blocked by
-default. This provides a secure-by-default approach that requires
-administrators to explicitly opt-in to allow external access if needed for
-specific use cases (e.g., external monitoring).
+This enhancement proposes an **opt-in** mechanism to block external access
+to CoreDNS running on bare metal nodes. The `BlockExternalDNSAccess` feature
+gate (initially Tech Preview) makes the capability available; once available,
+blocking is off by default and a cluster administrator opts in by setting
+`externalDNSAccessPolicy: Deny` in the Infrastructure object. Leaving the
+field unset (the default) preserves existing behavior, so no cluster — new or
+upgraded — changes behavior unless the administrator explicitly enables
+blocking.
 
 Since on-prem CoreDNS runs on the host network namespace on bare metal
 nodes (not as pods in the cluster), Kubernetes NetworkPolicies cannot be
@@ -180,11 +181,14 @@ VIP traffic redirection on bare metal nodes.
 1. Extend `coredns-monitor` in `openshift/baremetal-runtimecfg` to manage
    nftables rules for DNS port access, modeled on `haproxy-monitor`'s
    firewall rule management
-2. `coredns-monitor` reads the `externalDNSAccessPolicy` field from the
-   Infrastructure object's `BareMetalPlatformSpec` to determine behavior
-3. When `externalDNSAccessPolicy` is `Deny` (default) or unset,
-   `coredns-monitor` applies nftables rules that:
-   - Allow DNS queries from localhost (127.0.0.1, ::1)
+2. `coredns-monitor` reads the effective `externalDNSAccessPolicy` value from
+   the Infrastructure object's `BareMetalPlatformStatus` (populated by CNO
+   from the administrator-set `BareMetalPlatformSpec` field) to determine
+   behavior
+3. When `externalDNSAccessPolicy` is `Deny`, `coredns-monitor` applies
+   nftables rules that:
+   - Allow DNS queries from localhost (127.0.0.1, ::1) and from the node's
+     own host IP address(es)
    - Deny all other DNS queries from external sources
 4. When `externalDNSAccessPolicy` is `Allow`, `coredns-monitor` removes
    or does not apply the blocking nftables rules
@@ -207,18 +211,21 @@ CoreDNS static pod on each bare metal node, responsible for managing
 CoreDNS configuration and (with this enhancement) nftables firewall
 rules.
 
-#### Workflow: Enabling External Access Blocking (Default Secure Behavior)
+#### Workflow: Enabling External Access Blocking (Opt-in)
 
 1. The cluster administrator enables the Tech Preview feature set
-   on the cluster to activate the BlockExternalDNSAccess feature gate.
+   on the cluster to activate the BlockExternalDNSAccess feature gate, then
+   sets `externalDNSAccessPolicy: Deny` in the Infrastructure object to opt in.
 
-2. When the feature gate is enabled, `coredns-monitor` on each bare metal
-   node reads the `externalDNSAccessPolicy` field from the Infrastructure
-   object. If the field is unset or set to `Deny`, `coredns-monitor`
-   applies the secure-by-default behavior.
+2. `coredns-monitor` on each bare metal node reads the effective
+   `externalDNSAccessPolicy` value from the Infrastructure object's
+   `status.platformStatus.baremetal`. When the value is `Deny`,
+   `coredns-monitor` applies the blocking behavior (if it is `Allow` or unset,
+   no blocking rules are applied).
 
 3. `coredns-monitor` applies nftables rules on the node that:
-   - Allow DNS traffic (UDP/TCP port 53) from localhost (127.0.0.1, ::1)
+   - Allow DNS traffic (UDP/TCP port 53) from localhost (127.0.0.1, ::1) and
+     from the node's own host IP address(es)
    - Deny all other DNS traffic from external sources to port 53
 
 4. The nftables rules on each node enforce the blocking.
@@ -239,10 +246,11 @@ sequenceDiagram
     participant Node as Bare Metal Node
 
     Admin->>FG: Enable BlockExternalDNSAccess feature gate
-    Monitor->>Infra: Read externalDNSAccessPolicy
-    Infra-->>Monitor: Deny (default)
+    Admin->>Infra: Set externalDNSAccessPolicy Deny (opt in)
+    Monitor->>Infra: Read externalDNSAccessPolicy (platformStatus)
+    Infra-->>Monitor: Deny
     Monitor->>Node: Apply nftables rules
-    Note over Node: Block external DNS traffic Allow localhost only
+    Note over Node: Block external DNS traffic Allow localhost + node IP
     Monitor->>Node: Reconcile on reboot/config drift
 ```
 
@@ -254,7 +262,8 @@ specific network requirements):
 
 1. The administrator sets `externalDNSAccessPolicy: Allow` in the
    Infrastructure object's `BareMetalPlatformSpec`
-2. `coredns-monitor` on each node detects the configuration change and
+2. CNO reconciles the change into `BareMetalPlatformStatus`, and
+   `coredns-monitor` on each node detects the updated status value and
    removes the blocking nftables rules
 3. On-prem CoreDNS becomes accessible from external networks (subject to
    other network controls like hardware firewalls, network ACLs, etc.)
@@ -266,36 +275,70 @@ control for the common case.
 
 ### API Extensions
 
-This enhancement adds a new field to the Infrastructure object's
-`BareMetalPlatformSpec` in `openshift/api`. The Infrastructure object is
-where most bare metal host networking configuration already lives
-(including `APIServerInternalIPs`, `IngressIPs`, and `MachineNetworks`),
-making it the natural location for this setting.
+This enhancement adds a new field to the Infrastructure object in
+`openshift/api`. The Infrastructure object is where most bare metal host
+networking configuration already lives (including `APIServerInternalIPs`,
+`IngressIPs`, and `MachineNetworks`), making it the natural location for this
+setting.
 
-**New field in `BareMetalPlatformSpec`**:
+Following the pattern established for those existing fields (see
+[on-prem-mutable-vips](./on-prem-mutable-vips.md) and
+[on-prem-dual-stack-vips](./on-prem-dual-stack-vips.md)), the field is added
+to **both** `BareMetalPlatformSpec` and `BareMetalPlatformStatus`:
+
+- `BareMetalPlatformSpec.externalDNSAccessPolicy` is the **user-configurable
+  input**. Administrators write this field.
+- `BareMetalPlatformStatus.externalDNSAccessPolicy` is the **effective value**
+  that consumers read. The Cluster Network Operator (CNO) reconciles
+  `spec` → `status`, validating the change and keeping the two in sync, exactly
+  as it does today for `APIServerInternalIPs`/`IngressIPs`. `coredns-monitor`
+  reads the value from **`status`**, not `spec` — this matches how other on-prem
+  consumers (e.g. the keepalived templates rendered by MCO) read
+  `platformStatus` rather than `platformSpec`.
+
+This dual spec/status model also leaves room for future runtime
+configurability without further API changes.
+
+**New field in `BareMetalPlatformSpec`** (user input):
 
 ```go
-// ExternalDNSAccessPolicy controls whether external access to
-// on-prem CoreDNS instances on bare metal nodes is allowed.
-// When set to "Deny" (the default), coredns-monitor applies nftables
-// rules to block external DNS traffic, allowing only localhost access.
-// When set to "Allow", no blocking rules are applied and external
-// entities can query CoreDNS on bare metal nodes.
-// +kubebuilder:default=Deny
+// externalDNSAccessPolicy controls whether external access to on-prem
+// CoreDNS instances on bare metal nodes is allowed. When set to "Deny",
+// coredns-monitor applies nftables rules to block external DNS traffic,
+// allowing only localhost and the node's own IP addresses. When set to
+// "Allow" (the default), no blocking rules are applied and external entities
+// can query CoreDNS on bare metal nodes. Blocking is opt-in: it takes effect
+// only when an administrator sets this field to "Deny".
+// +kubebuilder:default=Allow
+// +optional
+ExternalDNSAccessPolicy ExternalDNSAccessPolicyType `json:"externalDNSAccessPolicy,omitempty"`
+```
+
+**New field in `BareMetalPlatformStatus`** (effective value, written by CNO):
+
+```go
+// externalDNSAccessPolicy reflects the effective external DNS access
+// policy, reconciled from the spec by the Cluster Network Operator.
+// This is the value consumed by coredns-monitor on each node.
 // +optional
 ExternalDNSAccessPolicy ExternalDNSAccessPolicyType `json:"externalDNSAccessPolicy,omitempty"`
 ```
 
 The `ExternalDNSAccessPolicyType` is a string type with two valid values:
-- `Deny` (default): Block external access to CoreDNS. `coredns-monitor`
-  applies nftables rules allowing only localhost.
-- `Allow`: Do not block external access. `coredns-monitor` removes or
-  skips blocking rules.
+- `Allow` (default): Do not block external access. `coredns-monitor` removes
+  or skips blocking rules. This preserves existing behavior.
+- `Deny`: Block external access to CoreDNS. `coredns-monitor` applies nftables
+  rules allowing only localhost and the node's own IP.
+
+The default is `Allow` on every cluster (new and upgraded), so enabling the
+feature never changes behavior on its own — blocking is strictly opt-in via
+`Deny`. This avoids any new-vs-upgraded special-casing.
 
 The feature is additionally gated by the `BlockExternalDNSAccess` feature
-gate during the Tech Preview phase. Once the feature reaches GA, the
-feature gate is removed and the `externalDNSAccessPolicy` field is the
-sole control mechanism.
+gate during the Tech Preview phase. The field is only consulted once the
+feature is active (via the feature gate during Tech Preview, and always once
+GA). Once the feature reaches GA, the feature gate is removed and the
+`externalDNSAccessPolicy` field is the sole control mechanism.
 
 ### Topology Considerations
 
@@ -350,30 +393,36 @@ The implementation requires the following components and changes:
    - Jira component: Networking / DNS (or potentially Baremetal)
    - Contact person (bnemec)
 
-2. **API field**: Add `externalDNSAccessPolicy` field to the
-   `BareMetalPlatformSpec` in the Infrastructure object (see API
-   Extensions section).
+2. **API field**: Add `externalDNSAccessPolicy` field to both the
+   `BareMetalPlatformSpec` and `BareMetalPlatformStatus` in the Infrastructure
+   object, and have CNO reconcile spec → status (see API Extensions section).
 
 3. **coredns-monitor enhancement** (in `openshift/baremetal-runtimecfg`):
    - Add nftables rule management to `coredns-monitor`, modeled on
      `haproxy-monitor`'s existing firewall rule management
-   - `coredns-monitor` reads the Infrastructure object to determine the
-     value of `externalDNSAccessPolicy`
-   - When `Deny` (default): apply nftables rules that allow DNS
-     (UDP/TCP port 53) from localhost (127.0.0.1, ::1) and deny all other
-     DNS traffic to port 53
+   - `coredns-monitor` reads the effective `externalDNSAccessPolicy` value
+     from the Infrastructure object's `status.platformStatus.baremetal`
+   - When `Deny`: apply nftables rules that allow DNS (UDP/TCP port 53) from
+     localhost (127.0.0.1, ::1) and from the node's own host IP address(es),
+     and deny all other DNS traffic to port 53. The node's host IP is needed
+     because some DNS queries are routed through the host network and arrive
+     via the node's primary interface address rather than loopback. The node
+     IP(s) are discovered the same way `haproxy-monitor` discovers the node
+     address, and the rule set must cover both IPv4 and IPv6 for dual-stack
+     nodes.
    - When `Allow`: remove or skip the blocking nftables rules
    - Continuously reconcile rules to ensure they persist across reboots
      and configuration drift
 
    Note: The concern about nftables rules not working with OVN-Kubernetes
-   shared gateway mode was investigated. For *inbound* external traffic to
-   host-network CoreDNS, nftables rules work because this traffic is not
-   managed by OVN-K. OVN-K shared gateway mode affects how egress traffic
-   is routed, not how inbound traffic to host-network services is
-   processed. The existing `haproxy-monitor` firewall rules for API VIP
-   redirection confirm that host-level nftables rules function correctly
-   in shared gateway mode.
+   shared gateway mode was investigated and does not apply here. For
+   *inbound* external traffic to host-network CoreDNS, nftables rules work
+   because this traffic is not managed by OVN-K — shared gateway mode affects
+   how egress traffic is routed, not how inbound traffic to host-network
+   services is processed. This is confirmed by the existing `haproxy-monitor`
+   firewall rules, which already use host-level nftables rules to redirect
+   inbound API VIP traffic in shared gateway mode; if those did not work,
+   bare metal clusters would see widespread API disruption.
 
 **Constraints and considerations**:
 
@@ -389,18 +438,21 @@ The implementation requires the following components and changes:
 
 ### Risks and Mitigations
 
-**Risk**: Enabling the feature gate automatically blocks external access by
-default, which could disrupt existing workflows or external monitoring
-systems that rely on querying on-prem CoreDNS from outside the cluster.
+**Risk**: An administrator who opts into blocking (`Deny`) could disrupt
+existing workflows or external monitoring systems that rely on querying
+on-prem CoreDNS from outside the cluster.
 
 **Mitigation**:
-- Comprehensive documentation warning administrators about the
-  secure-by-default behavior when enabling the feature gate
-- Provide clear instructions on how to set `externalDNSAccessPolicy:
-  Allow` in the Infrastructure object if external access is required
+- Blocking is opt-in: the default (`Allow`) never changes behavior on its own,
+  so this risk only arises from a deliberate `Deny` by the administrator.
+- Comprehensive documentation warning administrators about the effect of
+  setting `Deny` before they do so
+- Provide clear instructions on how to revert by setting
+  `externalDNSAccessPolicy: Allow` (or clearing the field) in the
+  Infrastructure object if external access is required again
 - Start with Tech Preview to gather feedback from early adopters
   about any disruption scenarios
-- Include prominent warnings in release notes and feature gate
+- Include prominent warnings in release notes and feature
   documentation
 
 **Risk**: Firewall rules may inadvertently block legitimate DNS traffic
@@ -421,8 +473,7 @@ This isolates the rules and avoids conflicts with other firewall
 management on the node.
 
 **Risk**: External monitoring or health check systems that need to query
-on-prem CoreDNS will be blocked by default when the feature gate is
-enabled.
+on-prem CoreDNS will be blocked if an administrator opts into `Deny`.
 
 **Mitigation**: Document this limitation clearly and prominently. Provide
 guidance on alternative approaches for external monitoring (e.g.,
@@ -434,15 +485,13 @@ firewall rules.
 
 ### Drawbacks
 
-- The secure-by-default approach means that enabling the feature gate will
-  immediately block external access, which could disrupt existing workflows
-  or external monitoring systems that rely on querying on-prem CoreDNS
-  from outside the cluster without warning
+- Because blocking is opt-in, clusters are not protected until an
+  administrator explicitly sets `Deny`; the hardening is not applied
+  automatically
 - This feature adds complexity to the `coredns-monitor` container with
   additional logic for managing nftables firewall rules
-- Organizations with external DNS monitoring or testing tools will need to
-  set `externalDNSAccessPolicy: Allow` in the Infrastructure object to
-  maintain their existing workflows
+- Administrators who opt into `Deny` but still have external DNS monitoring or
+  testing tools will need to revert to `Allow` to restore those workflows
 - Debugging firewall-related issues on nodes requires SSH access and
   knowledge of nftables, which is more complex than debugging
   Kubernetes-native resources
@@ -516,10 +565,10 @@ configuration (e.g., via cloud security groups, hardware firewalls).
 - No enforcement mechanism within OpenShift
 - Inconsistent security posture across different deployment environments
 
-**Reason not selected**: This enhancement provides defense-in-depth and
-enforces security best practices by default at the OpenShift cluster level,
-reducing the risk of misconfiguration and providing consistent security
-across all deployment environments.
+**Reason not selected**: This enhancement provides defense-in-depth and a
+built-in, enforceable opt-in control at the OpenShift cluster level, reducing
+the risk of misconfiguration and providing a consistent mechanism across all
+deployment environments.
 
 ### Alternative 4: MCO-Based Firewall Management
 
@@ -557,21 +606,26 @@ topology and provides dynamic reconciliation without node reboots.
    - **Resolved**: `coredns-monitor` manages rules directly. No MCO or
      Node Firewall Operator dependency required.
 
-3. **Where should the configuration live?**
-   - **Resolved**: `externalDNSAccessPolicy` field in the Infrastructure
-     object's `BareMetalPlatformSpec`. This is where most bare metal host
-     networking configuration already lives.
+3. **Where should the configuration live, and in spec or status?**
+   - **Resolved**: `externalDNSAccessPolicy` in the Infrastructure object,
+     added to **both** `BareMetalPlatformSpec` (user input) and
+     `BareMetalPlatformStatus` (effective value). CNO reconciles spec →
+     status and `coredns-monitor` reads status, matching how the existing
+     `APIServerInternalIPs`/`IngressIPs` fields are wired (see
+     [on-prem-mutable-vips](./on-prem-mutable-vips.md)).
 
 4. **Should we allow cross-node DNS queries?**
    - **Resolved**: No. Each node has its own CoreDNS instance and there
      is no normal use case where one node needs to query another's host
-     CoreDNS. Firewall rules allow localhost only by default.
+     CoreDNS. Firewall rules allow localhost and the node's own IP only by
+     default.
 
-5. **Is the secure-by-default approach the right choice?**
-   - **Resolved**: Yes. The feature gate controls Tech Preview -> GA
-     lifecycle. Once GA, `externalDNSAccessPolicy` (defaulting to `Deny`)
-     provides the secure-by-default behavior. Administrators can set
-     `Allow` if external access is needed.
+5. **Should blocking be opt-in or secure-by-default?**
+   - **Resolved**: Opt-in. `externalDNSAccessPolicy` defaults to `Allow` on all
+     clusters; administrators enable blocking by setting `Deny`. This keeps
+     upgrades and new installs behaviorally identical by default and avoids any
+     new-vs-upgraded special-casing. The feature gate only controls the Tech
+     Preview -> GA lifecycle. See Upgrade / Downgrade Strategy.
 
 ### Open
 
@@ -597,10 +651,11 @@ The test plan will include:
    - Infrastructure object `externalDNSAccessPolicy` field reading
 
 2. **Integration tests**:
-   - Verify firewall rules are deployed when the feature gate is enabled
+   - Verify firewall rules are deployed when `externalDNSAccessPolicy` is
+     set to `Deny`
    - Verify firewall rules are removed when `externalDNSAccessPolicy` is
-     set to `Allow`
-   - Verify firewall rules allow localhost DNS traffic
+     set to `Allow` or left unset
+   - Verify firewall rules allow localhost and node-IP DNS traffic
    - Verify firewall rules block external DNS traffic
 
 3. **E2E tests** (in openshift/origin or openshift-tests-extension):
@@ -610,11 +665,11 @@ The test plan will include:
        label
      - `[Suite:openshift/baremetal]` - test suite label (if applicable)
      - Additional labels as needed: `[Serial]`, `[Slow]`, `[Disruptive]`
-   - Test that localhost can resolve DNS after enabling the feature
-   - Test that external entities cannot query on-prem CoreDNS (requires
-     test infrastructure to simulate external access)
+   - Test that localhost can resolve DNS after opting into `Deny`
+   - Test that external entities cannot query on-prem CoreDNS when `Deny` is
+     set (requires test infrastructure to simulate external access)
    - Test on bare metal platforms only
-   - Test upgrade scenarios where the feature is enabled before upgrade
+   - Test upgrade scenarios where `Deny` is set before upgrade
    - Test that nftables rules are correctly applied and persist across
      node reboots
    - Test that setting `externalDNSAccessPolicy: Allow` removes blocking
@@ -632,19 +687,21 @@ TechPreviewNoUpgrade -> Default (GA).
 **Testing**:
 - Minimum 5 e2e tests implemented in openshift/origin with
   `[OCPFeatureGate:BlockExternalDNSAccess]` label covering:
-  - Internal DNS resolution continues to work with feature enabled
-    (default secure behavior)
-  - External DNS queries are blocked when `externalDNSAccessPolicy` is
-    empty/unset or set to "Deny"
+  - Internal DNS resolution continues to work when blocking is enabled
+    (`externalDNSAccessPolicy: Deny`)
+  - External DNS queries are blocked when `externalDNSAccessPolicy` is set to
+    "Deny"
   - External DNS queries succeed when `externalDNSAccessPolicy` is set to
-    "Allow"
-  - Upgrade scenario with feature enabled
+    "Allow" or left unset (the default)
+  - Enabling the feature gate alone (field unset) does not change behavior
+  - Upgrade scenario with the feature gate enabled leaves external access
+    intact unless the administrator opts into "Deny"
 
 **Documentation**:
 - End user documentation explaining:
-  - The secure-by-default behavior when feature gate is enabled
-  - How to explicitly allow external access using `externalDNSAccessPolicy:
-    Allow`
+  - How to opt into blocking using `externalDNSAccessPolicy: Deny`
+  - How to allow external access again using `externalDNSAccessPolicy:
+    Allow` (the default)
   - Limitations and CNI plugin requirements
   - How to verify the feature is working correctly
   - Troubleshooting steps
@@ -656,10 +713,9 @@ TechPreviewNoUpgrade -> Default (GA).
 
 **Feedback**:
 - Gathered feedback from at least 3 early adopter bare metal clusters
-- Documented any workflows that were disrupted by the secure-by-default
-  behavior
-- Validated that setting `externalDNSAccessPolicy: Allow` successfully
-  addresses use cases requiring external access
+- Documented any workflows that were disrupted after opting into `Deny`
+- Validated that reverting to `externalDNSAccessPolicy: Allow` successfully
+  restores use cases requiring external access
 
 **API Stability** (if applicable):
 - Any new API field/CRD is stable and no breaking changes are anticipated
@@ -690,11 +746,11 @@ TechPreviewNoUpgrade -> Default (GA).
 **Comprehensive Testing**:
 - Upgrade testing:
   - Upgrade from version without feature to version with feature on bare
-    metal (validates no disruption when feature gate is disabled)
-  - Upgrade with feature gate enabled (validates firewall rules persist
-    and external access remains blocked)
-  - Upgrade with feature gate enabled and override configuration allowing
-    external access (if applicable)
+    metal (validates no disruption; field defaults to `Allow`)
+  - Upgrade with the feature gate enabled but the field left unset (validates
+    no behavior change — external access remains available)
+  - Upgrade with `externalDNSAccessPolicy: Deny` set (validates firewall
+    rules persist and external access remains blocked across the upgrade)
 - Downgrade testing:
   - Downgrade with feature enabled on bare metal
   - Documentation for manual cleanup steps if needed (removing nftables
@@ -712,7 +768,7 @@ TechPreviewNoUpgrade -> Default (GA).
   - Security implications and best practices
   - Troubleshooting guide (how to check firewall rules on nodes)
   - Migration guide for bare metal clusters with external DNS dependencies
-- Release notes documenting the secure-by-default behavior for bare metal
+- Release notes documenting the opt-in blocking behavior for bare metal
 - Bare metal platform requirements clearly documented
 
 **Operational Maturity**:
@@ -726,7 +782,7 @@ TechPreviewNoUpgrade -> Default (GA).
 - Positive feedback from Tech Preview users on bare metal
 - No major usability issues reported
 - Documented common use cases and their solutions for bare metal
-- Validation that the secure-by-default approach is acceptable to bare
+- Validation that the opt-in blocking approach is acceptable to bare
   metal users
 
 **Security and API Review**:
@@ -750,26 +806,30 @@ TechPreviewNoUpgrade -> Default (GA).
 
 ## Upgrade / Downgrade Strategy
 
+Because blocking is opt-in (`externalDNSAccessPolicy` defaults to `Allow` on
+all clusters), upgrades and new installs are both safe by construction: no
+cluster changes DNS behavior unless an administrator explicitly sets `Deny`.
+There is no new-vs-upgraded special-casing.
+
 **Upgrades**:
 
 When upgrading from a version without this feature to a version with this
 feature on bare metal:
-- The feature gate will be disabled by default (Dev Preview)
-- Existing bare metal clusters will see no change in DNS behavior unless
-  administrators explicitly enable the BlockExternalDNSAccess feature gate
-- **IMPORTANT**: Once the feature gate is enabled, the secure-by-default
-  behavior activates immediately. External access to on-prem CoreDNS on
-  bare metal nodes will be blocked automatically via nftables rules
-  managed by `coredns-monitor`
-- Administrators who need external CoreDNS access must proactively set
-  `externalDNSAccessPolicy: Allow` in the Infrastructure object before
-  or immediately after enabling the feature gate to avoid service
-  disruption
+- The feature gate will be disabled by default during Tech Preview
+- The `externalDNSAccessPolicy` field defaults to `Allow`, so existing bare
+  metal clusters see no change in DNS behavior after the upgrade, even once
+  the feature gate is enabled
+- Administrators who want blocking must explicitly set
+  `externalDNSAccessPolicy: Deny` in the Infrastructure object
+- **IMPORTANT**: Setting `externalDNSAccessPolicy: Deny` activates blocking
+  on affected nodes via nftables rules managed by `coredns-monitor`;
+  administrators should confirm no external consumer depends on on-prem
+  CoreDNS before doing so
 
-When upgrading with the feature already enabled:
+When upgrading with blocking already enabled (`Deny`):
 - Firewall rules will persist during the upgrade
 - The feature should remain functional during the upgrade
-- The secure-by-default behavior persists across upgrades
+- The opt-in `Deny` setting persists across upgrades
 - `coredns-monitor` continues to reconcile nftables rules
 
 **Downgrades**:
@@ -811,8 +871,9 @@ If `coredns-monitor` is upgraded (via static pod update):
 ## Operational Aspects of API Extensions
 
 This enhancement adds an `externalDNSAccessPolicy` field to the existing
-Infrastructure object's `BareMetalPlatformSpec`. No new CRDs are
-introduced.
+Infrastructure object's `BareMetalPlatformSpec` (user input) and
+`BareMetalPlatformStatus` (effective value, reconciled by CNO). No new CRDs
+are introduced.
 
 **SLIs for monitoring**:
 - Standard Kubernetes API availability metrics apply (Infrastructure
@@ -839,9 +900,10 @@ introduced.
   or cannot apply nftables rules, DNS resolution continues to work
   normally, but external access may not be blocked on affected nodes.
   The `coredns-monitor` container will restart and retry.
-- **Firewall rules incorrectly block localhost traffic**: Localhost DNS
-  resolution may fail. Requires fixing firewall rule configuration to
-  ensure localhost (127.0.0.1, ::1) is in the allowlist.
+- **Firewall rules incorrectly block localhost or node-IP traffic**: Node DNS
+  resolution may fail if a query arrives via loopback or the node's own host
+  IP. Requires fixing firewall rule configuration to ensure localhost
+  (127.0.0.1, ::1) and the node's host IP address(es) are in the allowlist.
 - **Feature gate enabled on non-bare-metal cluster**: No effect - feature
   only applies to bare metal. No harm done.
 
@@ -858,34 +920,38 @@ introduced.
 
 **Detecting failure modes**:
 
-1. **Feature gate is enabled but firewall rules are not applied**:
+1. **`externalDNSAccessPolicy` is `Deny` but firewall rules are not applied**:
    - Symptom: External DNS queries to on-prem CoreDNS on bare metal nodes
-     succeed even though the feature gate is enabled
-   - Check the Infrastructure object: `oc get infrastructure cluster -o
+     succeed even though the policy is set to `Deny`
+   - Check the effective value consumed by `coredns-monitor`:
+     `oc get infrastructure cluster -o
+     jsonpath='{.status.platformStatus.baremetal.externalDNSAccessPolicy}'`
+   - Compare against the administrator-set value to confirm CNO has
+     reconciled it: `oc get infrastructure cluster -o
      jsonpath='{.spec.platformSpec.baremetal.externalDNSAccessPolicy}'`
    - SSH to a bare metal node and check firewall rules:
      - `sudo nft list ruleset | grep 53`
    - Check `coredns-monitor` logs on the node:
      - `crictl logs $(crictl ps --name coredns-monitor -q)`
 
-2. **Localhost DNS resolution fails after enabling feature gate**:
+2. **Node DNS resolution fails after opting into `Deny`**:
    - Symptom: Services on the node itself cannot resolve DNS
-   - SSH to the node and check if localhost (127.0.0.1, ::1) is allowed in
-     firewall rules
-   - Verify firewall rules: `sudo nft list ruleset | grep 127.0.0.1`
+   - SSH to the node and check that localhost (127.0.0.1, ::1) and the node's
+     own host IP address(es) are allowed in the firewall rules
+   - Verify firewall rules: `sudo nft list ruleset | grep 53`
 
-3. **External monitoring stops working after enabling feature gate**:
+3. **External monitoring stops working after opting into blocking**:
    - Symptom: External monitoring systems can no longer query on-prem
-     CoreDNS on bare metal nodes after enabling the BlockExternalDNSAccess
-     feature gate
-   - This is expected behavior due to secure-by-default
-   - Solution: Set `externalDNSAccessPolicy: Allow` in the Infrastructure
-     object's `BareMetalPlatformSpec`
+     CoreDNS on bare metal nodes after `externalDNSAccessPolicy` was set to
+     `Deny`
+   - This is expected behavior when blocking is enabled
+   - Solution: Set `externalDNSAccessPolicy: Allow` (or clear the field) in
+     the Infrastructure object's `BareMetalPlatformSpec`
 
 **Allowing external access**:
 
-To allow external access to on-prem CoreDNS (disabling the default
-blocking):
+To allow external access to on-prem CoreDNS again (turning off blocking that
+was opted into):
 1. Set `externalDNSAccessPolicy: Allow` in the Infrastructure object's
    `BareMetalPlatformSpec`:
    `oc patch infrastructure cluster --type merge -p '{"spec":{"platformSpec":{"baremetal":{"externalDNSAccessPolicy":"Allow"}}}}'`
