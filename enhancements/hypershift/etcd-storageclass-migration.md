@@ -73,8 +73,8 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
 
 1. **API:** with the `EtcdStorageClassMigration` feature gate,
    `storageClassName` can be changed, or added when it was not set. It cannot be
-   removed or set to an empty string. Without the gate it stays immutable, as it
-   is today. The StorageClass override of a shard that sets PersistentVolume
+   removed, and an empty string can only be set at creation. Without the gate it
+   stays immutable, as it is today. The StorageClass override of a shard that sets PersistentVolume
    storage follows the same rules.
 2. **HyperShift Operator:** keeps the previous StorageClass on the
    HostedControlPlane unless the gate is enabled, the control plane operator image
@@ -97,20 +97,29 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
    including that the StorageClass exists. Until then the condition says why.
 4. The Control Plane Operator checks that etcd has more than one member. If not,
    nothing changes and the condition says why.
-5. It deletes the etcd StatefulSet with orphan propagation and creates it again
-   with the new StorageClass. The pods and PVCs keep running. The new
-   StatefulSet adopts the pods and keeps using the PVCs.
+5. Right after it applies the control plane components, it deletes the etcd
+   StatefulSet with orphan propagation, and the next reconcile creates it again
+   with the new StorageClass. It does this only when the etcd component was
+   applied without error in that reconcile, so a reconcile that stops before the
+   components does not leave etcd without its StatefulSet. The pods and PVCs keep
+   running. The new StatefulSet adopts the pods and keeps using the PVCs.
 6. For each member whose PVC uses another StorageClass, highest ordinal first,
    it deletes the member's PVC and pod, as `recover-etcd` does. A member that is
    not ready goes first, because replacing it does not reduce availability. The
    StatefulSet creates both again, the PVC on the new StorageClass. The
    `reset-member` init container finds no data, replaces the old member entry,
    and the member syncs from its peers. If the PVC was deleted but the pod was
-   not, the next pass deletes the pod.
+   not, the next pass deletes the pod. A member whose PVC is being deleted counts
+   as not moved, whatever its StorageClass, so this also happens when the
+   previous StorageClass was set back in the meantime.
 7. It moves to the next member only when the replaced one is ready.
-8. PersistentVolume shards migrate the same way, one StatefulSet at a time.
-9. `EtcdStorageClassUpToDate` becomes `True` once every PVC uses the new
-   StorageClass and the replaced members are ready. A last member that is not
+8. PersistentVolume shards migrate the same way. Members are replaced in one
+   StatefulSet at a time, main first. Each StatefulSet is a separate etcd
+   cluster with its own replacement rules, so the order limits the load on the
+   storage, not the fault tolerance.
+9. `EtcdStorageClassUpToDate` becomes `True` once every member has a PVC on the
+   new StorageClass that is not being deleted, the StatefulSet template uses it,
+   and the replaced members are ready. A last member that is not
    ready keeps it `False`, and after 20 minutes it reports `MigrationStalled`.
    The condition itself records that a migration is running, so this also holds
    after a restart of the Control Plane Operator. Outside a migration, an etcd
@@ -133,6 +142,12 @@ Migration and etcd recovery cannot replace members at the same time:
   does nothing while a member that the migration replaced is still syncing.
 * Recovery runs in the HyperShift Operator's reconcile, which stops while
   reconciliation is paused.
+* The checks and the deletion are not atomic. If another member fails between
+  them, the migration still replaces its member. A recovery Job started for the
+  failed member does no harm: `recover-etcd` checks etcd when its pod runs,
+  seconds after the deletion, and does nothing while more than one member is
+  unhealthy. What remains is the risk of another member failing while one is
+  replaced, listed under Risks, as during a rolling update.
 
 | Status | Reason | Meaning |
 | --- | --- | --- |
@@ -186,8 +201,8 @@ No dependency on features excluded from OKE.
   main StorageClass. `storage` still cannot be added to a shard after creation,
   so a shard created without it always follows the main StorageClass.
 * `volumeClaimTemplates` are immutable, so a StorageClass change recreates the
-  StatefulSet before the normal apply. New PVCs get the size requested at that
-  time.
+  StatefulSet: it is deleted after the components are applied, and the next
+  apply creates it. New PVCs get the size requested at that time.
 * Deleting a pod directly bypasses the PodDisruptionBudget. The replacement
   rules above do its job.
 * Old PersistentVolumes follow the reclaim policy of the old StorageClass.
@@ -206,7 +221,7 @@ No dependency on features excluded from OKE.
 | Another member fails while a replaced member syncs, and quorum is lost | One member at a time, only when the others are healthy. The database is at most 8 GiB, so the window is short. A backup first is recommended |
 | The new volume cannot be provisioned | The member stalls with `MigrationStalled`. Setting the StorageClass back moves it back |
 | etcd recovery and the migration act at the same time | They exclude each other, see Workflow Description. A member that recovery recreates uses the new StorageClass |
-| A pod dies while the StatefulSet is being recreated | Its recreation is delayed until the StatefulSet exists again |
+| A pod dies while the StatefulSet is being recreated | Its recreation is delayed until the StatefulSet exists again, normally the next reconcile, because the StatefulSet is only deleted right after its component was applied |
 | Rollback during a migration | See Upgrade / Downgrade Strategy |
 
 Security review: TBD. The Control Plane Operator deletes and recreates the etcd
