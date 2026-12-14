@@ -4,7 +4,7 @@ authors:
   - "@patjlm"
 reviewers:
   - "@csrwng, for HyperShift control plane architecture"
-  - "@ironcladlou (Dan Mace), for HyperShift architecture and API shape"
+  - "@ironcladlou, for HyperShift architecture and API shape"
   - "@deads2k, for supportability and managed-service perspective"
   - "@JoelSpeed, for API review"
 approvers:
