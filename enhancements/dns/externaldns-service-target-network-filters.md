@@ -107,6 +107,11 @@ Confirm operator availability and feature-gate behavior for this distribution as
 
 ### Implementation Details/Notes/Constraints
 
+The Service filtering work depends on completion of the ExternalDNS operand rebase targeted for OpenShift 5.2
+and publication of the rebased image for the operator to consume. The rebase must preserve non-address records
+when CIDR filters are active. Record the downstream source revision, image pullspec by digest, and passing
+record-type tests on the rebase epic. [Operand rebase (NE-2830)](https://redhat.atlassian.net/browse/NE-2830)
+
 Emit one `--target-net-filter=<CIDR>` or `--exclude-target-net=<CIDR>` argument per configured entry for a Service
 source. The controller should regenerate the Deployment arguments on each configuration change, including clearing a list.
 The operand filters A and AAAA endpoints. If every target is removed, it omits that endpoint from its desired records.
@@ -131,7 +136,7 @@ A Route normally targets its router hostname and can also carry an explicit IP t
 ## Open Questions
 
 - How will the OLM bundle deliver the gate-specific schema, and how will the operator verify that the selected operand has the A/AAAA-only filtering behavior?
-- Which operator and operand builds form the first compatible pair? What happens to existing provider records when a previously published endpoint loses all its targets?
+- Which operator catalog build will first consume the verified image from NE-2830? What happens to existing provider records when a previously published endpoint loses all its targets?
 
 ## Test Plan
 
