@@ -17,7 +17,7 @@ approvers:
 api-approvers:
   - "@joelspeed"
 creation-date: 2026-09-04
-last-updated: 2026-12-09
+last-updated: 2026-12-15
 status: provisional
 tracking-link:
   - https://redhat.atlassian.net/browse/OCPSTRAT-3602
@@ -93,28 +93,33 @@ managing authoritative DNS for external clients are outside this delivery.
 
 ## Proposal
 
-Add DNS and LB policy to `Infrastructure/cluster.spec.networking`, outside the
-platform union. The Cluster Network Operator (CNO) validates the request against
-cluster state and copies the accepted policy to status. The Machine Config
-Operator (MCO) reads that copy to configure the nodes. Machine provisioning
-continues under the site's existing platform configuration.
+Without this feature, a platform `None` SNO relies on customer ("site")
+infrastructure for API and ingress access, with optional Assisted/ABI dnsmasq
+for node-local DNS. This proposal lets administrators choose DNS and
+load-balancer ownership independently of machine provisioning:
 
-| DNS management | LB type | Result on platform `None` SNO |
-| --- | --- | --- |
-| `UserManaged` | `UserManaged` | Keep site/installer DNS and site access. On SNO, clients can reach the node directly. |
-| `ClusterManaged` | `UserManaged` | DNS-only. CoreDNS resolves `api`, `api-int`, and `*.apps` names to discovered node addresses. |
-| `ClusterManaged` | `ClusterManaged` | OpenShift manages dedicated API and ingress VIPs. Managed DNS publishes those addresses after the services are reachable. |
-| `UserManaged` | `ClusterManaged` | Candidate combination. CNO rejects this pairing until site DNS is qualified against HAProxy's `api-int` startup check and cutover ordering. |
+- `UserManaged` leaves the service to customer/site infrastructure (or the
+  installer's existing DNS setup).
+- `ClusterManaged` hands ownership of the service to OpenShift. A
+  provider-supplied cloud LB is a third case, described under [Coexistence and
+  authority](#coexistence-and-authority).
 
-Both selectors use `ClusterManaged` when OpenShift owns the service and
-`UserManaged` when the site owns it. A provider-supplied cloud LB is a third
-ownership case, described under [Coexistence and
-authority](#coexistence-and-authority).
+| DNS management | LB type | Availability | Result on platform `None` SNO |
+| --- | --- | --- | --- |
+| `UserManaged` | `UserManaged` | Existing baseline (explicit opt-out new in 3602) | Keep site/installer DNS and site access. On SNO, clients can reach the node directly. |
+| `ClusterManaged` | `UserManaged` | Existing behind gate (`OCPSTRAT-3609`); explicit choice in 3602 | DNS-only. CoreDNS resolves `api`, `api-int`, and `*.apps` names to discovered node addresses. |
+| `ClusterManaged` | `ClusterManaged` | New in `OCPSTRAT-3602` | OpenShift manages dedicated API and ingress VIPs. Managed DNS publishes those addresses after the services are reachable. |
+| `UserManaged` | `ClusterManaged` | Deferred (rejected initially) | Rejected by CNO in this initial delivery because OpenShift cannot gate external `api-int` cutover against HAProxy's startup check (see [Open Questions](#open-questions)). |
+
+The policy is stored on the `Infrastructure/cluster` resource (see [API
+Extensions](#api-extensions)). The Cluster Network Operator (CNO) validates
+requests against cluster state and publishes the accepted policy in status; the
+Machine Config Operator (MCO) renders node configuration only from that status.
 
 | Component | Reads | Owns / Writes | Out of Scope |
 | --- | --- | --- | --- |
 | **Installer / Assisted / ABI** | `install-config.yaml`, `install-config-overrides`, FeatureSet | Rejects mixed legacy platform DNS/LB + `networking.infrastructure`; resolves Day-1 defaults; writes `spec.networking` and seeds initial `status.networking.{configuration,generation}` in `cluster-infrastructure-02-config.yml`; ABI forwards `networking.infrastructure` via `install-config-overrides` and Assisted honors it in `UsesClusterManagedDNS` before omitting `50-master-dnsmasq-configuration`. | Day-2 reconciliation; mutating existing clusters on upgrade; Assisted host-level VIP pre-flight checks on `platform: None`. |
-| **CRD Admission (CEL)** | `Infrastructure/cluster` (`spec` vs. `status`) | Schema, distinct usable unicast VIPs in `machineNetworks`, one-way ownership, and post-acceptance immutability via root-level `FeatureGateAwareXValidation`. | New webhooks; cross-object or LAN checks. |
+| **CRD Admission (CEL)** | `Infrastructure/cluster` (`spec` vs. `status`) | Schema, platform eligibility, distinct usable unicast VIPs in `machineNetworks`, one-way ownership, and post-acceptance immutability via root-level `FeatureGateAwareXValidation`. | New webhooks; cross-object or LAN checks. |
 | **CNO (`infrastructureconfig`)** | `Infrastructure`, `FeatureGate`, `ClusterOperator/machine-config`, `MachineConfig/50-master-dnsmasq-configuration`, `ControllerConfig`, `MachineConfigPool/master`, `Node` addresses, live endpoints | Sole writer of `Infrastructure/cluster.status.networking` (`configuration`, `generation`, `endpoints`, `conditions`), prerequisite checks, rollout correlation, and endpoint probes. | Rendering MachineConfigs, managing static pods, or mutating `spec.networking`. |
 | **MCO** | `ControllerConfig.spec.infra` (`status.networking.configuration` only) | Renders `openshift-kni-infra` assets (node + bootstrap), rolls `MachineConfigPool/master`, and stamps merged source MC revision + target name on the pool. *(Networking template content: networking/on-prem/SNO OWNERS.)* | Reading unaccepted `spec.networking`, policy approval, VIP probing, or back-reading user/Assisted MachineConfigs. |
 | **`baremetal-runtimecfg`** | Node-IP files, NetworkManager upstreams, VIP/cluster inputs | Init and monitor sidecars inside CoreDNS, keepalived, and HAProxy pods (node-IP discovery, single-backend unicast keepalived on SNO, VIP-before-DNS cutover gating). | Reading or writing `Infrastructure` status. |
@@ -155,22 +160,37 @@ decision][assisted]
 
 #### Existing cluster on the `None` platform: managed-LB opt-in
 
-1. Reserve dedicated VIPs reachable on the machine network, verify they are
-   unused, and retain console access and the existing API/DNS path.
-2. Apply the Infrastructure policy once. CNO acceptance starts the cutover on
-   the existing SNO.
-3. Keep the working DNS answers while starting the VIP services. MCO rolls out
-   keepalived, HAProxy, and VIP-aware CoreDNS in one MachineConfig. HAProxy
-   starts only after its `verify-api-int-resolvable` init container reaches
-   `api-int`. `corednsmonitor` keeps serving discovered node IPs until local
-   checks against the API VIP and a cluster-owned ingress health target through
-   the ingress VIP pass, then publishes the VIPs in CoreDNS. After an
-   interruption or reboot, `corednsmonitor` repeats those checks before
-   publishing the VIPs.
-4. CNO reports `Ready` after the final configuration has rolled out and the
-   published names serve API and ingress traffic. Verify DNS and access from a
-   site client, and Machine Config Server (MCS) reachability and certificates
-   on port 22623, before retiring the site's previous access path. [HAProxy startup][haproxy]
+In this initial delivery, Day-2 managed-LB opt-in requires setting both
+`dns.management` and `loadBalancer.type` to `ClusterManaged` (`UserManaged` DNS
+with `ClusterManaged` LB is rejected initially because OpenShift cannot gate
+external `api-int` cutover against HAProxy's startup check; see [Open
+Questions](#open-questions)). Clusters already running `OCPSTRAT-3609` DNS-only
+keep managed DNS and transition its answers from node IPs to the VIPs.
+
+1. The administrator reserves dedicated VIPs reachable on the machine network,
+   verifies they are unused, and retains console access and the existing API/DNS
+   path.
+2. The administrator applies `Infrastructure/cluster` `spec.networking` once
+   (see the Day-2 YAML example in [Desired configuration](#desired-configuration)).
+   CNO validates and accepts the policy in status, starting the cutover.
+3. MCO and `baremetal-runtimecfg` deploy the VIP stack while keeping working DNS
+   answers active:
+   1. MCO rolls out `keepalived`, `haproxy`, and VIP-aware `coredns` in one
+      MachineConfig.
+   2. HAProxy starts only after its `verify-api-int-resolvable` init container
+      reaches `api-int` over the existing path.
+   3. `corednsmonitor` keeps serving discovered node IPs until local checks
+      against the API VIP and a cluster-owned ingress health target through the
+      ingress VIP pass, then publishes the VIPs in CoreDNS.
+   4. After an interruption or reboot, `corednsmonitor` repeats those checks
+      before publishing the VIPs.
+4. MCO does not write `Infrastructure.status.networking`. Instead, CNO observes
+   `ControllerConfig` template completion and `MachineConfigPool/master` rollout
+   (see [Accepted configuration and completion](#accepted-configuration-and-completion)),
+   probes the selected DNS, API, and ingress endpoints, and sets `Ready=True`.
+5. The administrator verifies DNS and API/ingress access from a site client, as
+   well as Machine Config Server (MCS) reachability and certificates on port
+   22623, before retiring the site's previous access path. [HAProxy startup][haproxy]
 
 #### Legacy configuration and DNS adoption
 
@@ -262,10 +282,12 @@ on-prem address model. Each VIP list
 contains one address per selected family, up to two. Families and order must
 match across lists, and all VIPs must be distinct, usable unicast host addresses
 (excluding network and broadcast addresses) within the one to 32 unique machine
-CIDRs. Admission enforces syntax, these relationships, and lifecycle rules using
-root-level `FeatureGateAwareXValidation` CEL rules comparing `spec.networking`
-against `status.networking.configuration`, following the pattern used by
-`MutableTopology` without adding a webhook. A never-accepted request may be
+CIDRs. Admission enforces syntax, platform eligibility (rejecting `spec.networking` on
+unsupported platforms immediately), these relationships, and lifecycle rules
+using root-level `FeatureGateAwareXValidation` CEL rules comparing
+`spec.networking` against `status.networking.configuration` and
+`status.platformStatus.type`, following the pattern used by `MutableTopology`
+without adding a webhook. A never-accepted request may be
 corrected or withdrawn. Once accepted, ownership may move from user-managed to
 managed through a supported handoff. Admission rejects the reverse, removal of
 an accepted parent, or changes to accepted managed VIPs and networks. Because
@@ -281,8 +303,11 @@ CNO extends its Infrastructure controller and owns
 `status.networking.configuration` alongside its source `metadata.generation` in
 `status.networking.generation`, CNO verifies:
 
-- `Infrastructure.status.platformStatus.type == None`
+- `Infrastructure.status.platformStatus.type == None` and
+  `controlPlaneTopology != External`,
 - `FeatureGate/cluster` enables `UnifiedClusterManagedDNSAndLB`,
+- the requested DNS/LB pairing is supported (rejecting `UserManaged` DNS with
+  `ClusterManaged` LB in this initial delivery),
 - `ClusterOperator/machine-config` is at the target release version and neither
   progressing nor degraded, and
 - `MachineConfig/50-master-dnsmasq-configuration` is absent or matches a
@@ -331,9 +356,12 @@ status:
 
 Completion requires both conditions true, with their `observedGeneration` and
 `status.networking.generation` matching the current Infrastructure generation.
-These conditions belong only to networking and do not degrade unrelated
-operators. Reporting ongoing service health in a separate `Available` condition
-rather than clearing `Ready` later is an open alternative for API review.
+CNO setting `Accepted=False` or `Ready=False` on `status.networking.conditions`
+does not itself force unrelated `ClusterOperator`s to report `Degraded` (though
+a broken active ingress VIP path would still surface normally through
+`ClusterOperator/ingress` canary checks). Reporting ongoing service health in a
+separate `Available` condition rather than clearing `Ready` later is an open
+alternative for API review.
 
 MCO's operator embeds Infrastructure in `ControllerConfig.spec.infra`. Its
 template controller reads `status.networking.configuration` even when a newer
@@ -498,10 +526,12 @@ control-plane node. Managed LB also consumes resources even with one backend.
 
 ## Open Questions
 
-- **API and networking:** Qualify site DNS with managed LB against HAProxy's
-  `api-int` startup check. Decide whether a `PlatformManaged` value is needed
-  now and whether ongoing health needs a separate `Available` condition.
-  Coordinate shared fields with PR #2130.
+- **API and networking:** Decide whether to support `UserManaged` DNS with
+  `ClusterManaged` LB (requires handling or changing HAProxy's
+  `verify-api-int-resolvable` startup check when external site DNS owns
+  `api-int`). Decide whether a `PlatformManaged` value is needed now and whether
+  ongoing health needs a separate `Available` condition. Coordinate shared
+  fields with PR #2130.
 - **MCO and CNO:** Confirm whether MCO prefers the pool annotation over
   populating `UID`/`ResourceVersion` on `configuration.source`, and agree on
   steady-state probe cadence.
