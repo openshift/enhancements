@@ -115,7 +115,8 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
    not, the next pass deletes the pod. A member whose PVC is being deleted counts
    as not moved, whatever its StorageClass, so this also happens when the
    previous StorageClass was set back in the meantime.
-7. It moves to the next member only when the replaced one is ready.
+7. It moves to the next member only when the replaced one is ready and etcd
+   itself reports the other members healthy, as described below.
 8. PersistentVolume shards migrate the same way. In each pass the Control Plane
    Operator works on the first StatefulSet that needs it, main first, so members
    are usually replaced in one StatefulSet at a time. A new request while a shard
@@ -133,7 +134,22 @@ a faster tier, such as gp2 to gp3 on AWS, to fix etcd latency.
 
 A member is replaced only when every other member's pod is ready, no
 `etcd-recovery` Job exists in the control plane namespace, and
-reconciliation is not paused. The member itself may be unhealthy, and goes
+reconciliation is not paused. Right before it deletes the member, the Control
+Plane Operator also checks quorum through etcd, as the cluster-etcd-operator's
+`clustermemberremovalcontroller` does before it removes a member: every other
+member must be a started voting member in etcd's member list and answer a
+linearizable read. If any of them does not, nothing is deleted and the
+condition reports `MigrationBlocked` with the member and the error. Pod
+readiness alone does not show quorum: the etcd readiness probe does a
+serializable read on the member's own endpoint, which keeps succeeding when the
+member has lost contact with the others. A linearizable read goes through the
+leader, which confirms it with a quorum, and returns only once the member has
+applied the leader's log up to the read. So the check also shows, at the time
+of the deletion, that the member replaced before is still caught up. Readiness
+already shows it once, when the member starts: etcd serves clients only after
+the member's own publish request has been applied.
+
+The member itself may be unhealthy, and goes
 first when it is, so a member that stalled can be moved back even after the
 members before it in the order have moved. Progress is read from the
 StorageClass of each PVC, so a restart of the operator continues where it
@@ -222,19 +238,27 @@ No dependency on features excluded from OKE.
 * Deleting a pod directly bypasses the PodDisruptionBudget. The replacement
   rules above do its job.
 * Old PersistentVolumes follow the reclaim policy of the old StorageClass.
-* A member counts as healthy when its pod is ready. The etcd pod's readiness
-  probe is served by the `cluster-etcd-operator readyz` sidecar, which checks the
-  member's own endpoint, so the Control Plane Operator needs no etcd client.
+* The quorum check before each replacement uses the health check of the
+  cluster-etcd-operator, which HyperShift already carries in `pkg/etcdcli` for
+  the defrag sidecar. That code reads the client certificate from files mounted
+  in the etcd pod, so the Control Plane Operator gets a variant that takes the
+  `etcd-client-tls` Secret, which it already manages. It connects to the
+  StatefulSet's client service and to each member's client URL in its own
+  namespace, which the existing same-namespace NetworkPolicy allows. The check
+  runs only right before a deletion, so etcd sees no extra requests outside a
+  migration, and each request has a short timeout so a member that hangs does
+  not block the reconcile.
 * The HyperShift Operator gets `get` on `storageclasses` for the StorageClass
   check.
-* Implementation: https://github.com/openshift/hypershift/pull/10604, a draft
-  stacked on https://github.com/openshift/hypershift/pull/10467.
+* Implementation: stacked on https://github.com/openshift/hypershift/pull/10467.
+  The draft https://github.com/openshift/hypershift/pull/10604 is closed until
+  that one merges; a new pull request will link it.
 
 ### Risks and Mitigations
 
 | Risk | Mitigation |
 | --- | --- |
-| Another member fails while a replaced member syncs, and quorum is lost | One member at a time, only when the others are healthy. The database is at most 8 GiB, so the window is short. A backup first is recommended |
+| Another member fails while a replaced member syncs, and quorum is lost | One member at a time, only when etcd reports every other member healthy and the member replaced before has caught up. The database is at most 8 GiB, so the window is short. A backup first is recommended |
 | The new volume cannot be provisioned | The member stalls with `MigrationStalled`. Setting the StorageClass back moves it back; a cluster created with an empty StorageClass sets another named one, see Support Procedures |
 | etcd recovery and the migration act at the same time | They exclude each other, except for a narrow race described in Workflow Description. A member that recovery recreates uses the new StorageClass |
 | A pod dies while the StatefulSet is being recreated | Its recreation is delayed until the StatefulSet exists again, normally the next reconcile, because the StatefulSet is only deleted right after its component was applied |
@@ -268,14 +292,18 @@ messages.
 1. Single-member etcd: replacing its only member loses the data. Temporarily
    scaling to three members has no downtime but needs room for two more pods.
    Copying the data to a new volume is simpler but stops etcd. Decide before GA.
-2. Does pod readiness prove that a replaced member has caught up with the
-   leader, or should the Control Plane Operator also compare the member's applied
-   index with the leader's before replacing the next member?
+2. Resolved: does pod readiness prove that a replaced member has caught up with
+   the leader? When the member starts, yes, because etcd serves clients only
+   after the member's publish request has been applied. It does not show that
+   the members still have quorum, so the Control Plane Operator also checks
+   through etcd before each replacement, as the cluster-etcd-operator does. See
+   Workflow Description.
 
 ## Test Plan
 
-* Unit tests for the choice of the next member and the replacement rules, and
-  envtest suites for the validation rules.
+* Unit tests for the choice of the next member and the replacement rules, the
+  quorum check against a fake etcd client, and envtest suites for the
+  validation rules.
 * An e2e test that migrates a highly available cluster and checks that the
   hosted API stays available and the data is intact. It needs the feature gate,
   so it needs a tech preview CI lane.
