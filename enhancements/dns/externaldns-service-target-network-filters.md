@@ -1,0 +1,182 @@
+---
+title: externaldns-service-target-network-filters
+authors:
+  - "@bentito"
+reviewers:
+  - "@Miciah" # DNS records and Service source behavior
+approvers:
+  - "@gcs278" # ExternalDNS Operator
+api-approvers:
+  - "@JoelSpeed" # Requested for API review. Assignment is pending.
+creation-date: 2026-12-15
+last-updated: 2026-12-15
+status: provisional
+tracking-link:
+  - https://redhat.atlassian.net/browse/NE-1860
+  - https://redhat.atlassian.net/browse/OCPSTRAT-1724
+see-also:
+  - "/enhancements/dns/externaldns-operator.md"
+---
+
+# Filter the IP targets that ExternalDNS publishes for Services
+
+## Summary
+
+Add two optional CIDR lists to the Service source options in the ExternalDNS custom resource.
+Administrators can use these lists to select which discovered IPv4 and IPv6 targets the operand publishes.
+This proposal requests API review of the field names and their placement under `spec.source.service` in both served versions.
+
+## Motivation
+
+A Service can expose addresses from multiple networks while its DNS consumers can reach only one of them.
+For example, an administrator using a headless Service may want to publish only addresses on a secondary network.
+Filtering operates on the addresses the Service source already discovers. The secondary address must first appear among those targets.
+
+### User Stories
+
+- As a cluster administrator, I want a Service hostname to resolve to addresses in the CIDRs reachable by my clients.
+- As an operator developer, I want to exercise the same resource on a standalone Kubernetes cluster such as Kind.
+
+### Goals
+
+- Express include and exclude networks as typed configuration for the Service source.
+- Validate IPv4 and IPv6 CIDRs and identify a malformed entry by field and index.
+- Make the preview explicit on OpenShift and standalone Kubernetes.
+
+### Non-Goals
+
+Route target filtering, secondary-network address discovery, and a general-purpose operand argument API are outside the scope of this proposal.
+
+## Proposal
+
+### Workflow Description
+
+On OpenShift, the administrator uses an operator and operand that provide the preview on a cluster with
+`ExternalDNSTargetNetFilter` enabled in `TechPreviewNoUpgrade`. On standalone Kubernetes, a developer opts in
+with one documented `kubectl apply -k` command. The development overlay installs the preview schema and enables the
+corresponding admission and reconciliation behavior. On OpenShift the cluster feature gate controls access.
+
+The following fragment would publish targets within `192.0.2.0/24` except for addresses in its upper half.
+
+```yaml
+spec:
+  source:
+    type: Service
+    service:
+      serviceType:
+        - ClusterIP
+      targetNetFilter:
+        - 192.0.2.0/24
+      excludeTargetNet:
+        - 192.0.2.128/25
+```
+
+### API Extensions
+
+Extend `ExternalDNSServiceSourceOptions` in `externaldns.olm.openshift.io/v1alpha1` and `v1beta1`.
+Each field is an optional JSON array of IPv4 or IPv6 CIDR strings.
+
+| Field | Meaning |
+| --- | --- |
+| `spec.source.service.targetNetFilter` | When populated, retain an address only if at least one entry contains it. |
+| `spec.source.service.excludeTargetNet` | Remove addresses that match any entry, including addresses that passed the include filter. |
+
+Omitting a list or supplying an empty list emits no flag for that list. If both lists are empty, filtering is inactive.
+Admission rejects malformed entries anywhere in either list. The field path follows the existing `serviceType` option
+and associates the choice with the source that can use it. On create or update, if `spec.source.type` is `OpenShiftRoute`,
+admission rejects each non-empty Service filter and reports its full field path. If both lists contain entries,
+the response identifies both fields. Empty or omitted lists do not trigger this rule.
+
+### Topology Considerations
+
+#### Hypershift / Hosted Control Planes
+
+The inputs are the Service targets visible to the operator-managed operand. Verify the source of the guest cluster's feature state before advertising the preview for hosted control planes.
+
+#### Standalone Clusters
+
+Exercise schema visibility, admission, and reconciliation on an OpenShift preview cluster and through the standalone Kubernetes overlay. Ordinary Kubernetes installations start with the feature disabled.
+
+#### Single-node Deployments or MicroShift
+
+Filtering depends on the addresses discovered for a Service and is independent of node count. The preview test matrix and applicable operator distributions need confirmation before release.
+
+#### OpenShift Kubernetes Engine
+
+Confirm operator availability and feature-gate behavior for this distribution as part of defining the release test matrix.
+
+### Implementation Details/Notes/Constraints
+
+Emit one `--target-net-filter=<CIDR>` or `--exclude-target-net=<CIDR>` argument per configured entry for a Service
+source. The controller should regenerate the Deployment arguments on each configuration change, including clearing a list.
+The operand filters A and AAAA endpoints. If every target is removed, it omits that endpoint from its desired records.
+Non-address endpoints, including a Service whose target is a hostname, must pass through the filter.
+
+### Risks and Mitigations
+
+An operand that skips malformed include values can broaden DNS publication. Validate before reconciliation.
+A controller starting an unfiltered operand after losing access to the gate would have a similar effect.
+Surface the problem and avoid rolling out the unfiltered configuration when filters were requested.
+
+### Drawbacks
+
+Maintainers must keep two served schemas, admission, and deployment argument generation aligned across OpenShift and standalone Kubernetes.
+
+## Alternatives (Not Implemented)
+
+The original API story placed the lists directly on `spec.source`. That placement could suit a future feature for all
+sources that produce address records. It would also let a Route configuration express filters even though the preview is scoped to Services.
+A Route normally targets its router hostname and can also carry an explicit IP target annotation.
+
+## Open Questions
+
+- How will the OLM bundle deliver the gate-specific schema, and how will the operator verify that the selected operand has the A/AAAA-only filtering behavior?
+- Which operator and operand builds form the first compatible pair? What happens to existing provider records when a previously published endpoint loses all its targets?
+
+## Test Plan
+
+Test both served versions with valid IPv4 and IPv6 ranges, a mixed list containing a malformed entry, and empty lists.
+On an OpenShiftRoute source, test each misplaced filter separately and together, checking the full field paths on create and update.
+Exercise include-only, exclude-only, overlapping ranges, and changing or clearing the lists on an existing Deployment.
+On Kind and OpenShift, use a Service with known targets and observe the DNS answers. Cover a headless Service and an
+endpoint that loses all its targets. Verify that a Service with a hostname target and a Route with a CNAME continue to publish correctly.
+
+## Graduation Criteria
+
+### Dev Preview -> Tech Preview
+
+Complete API review. Verify Default and preview admission, the development overlay, and the full operator-to-operand path
+against the selected operand build. Document prerequisites, unsupported configurations, and all-targets-filtered behavior.
+
+### Tech Preview -> GA
+
+Review test results, upgrade and operand compatibility, user feedback, diagnostics, and product documentation with Network Edge, QE and release owners before proposing promotion to Default.
+
+### Removing a deprecated feature
+
+Consider removal of the preview gate separately after promotion and after supported versions agree on its behavior.
+
+## Upgrade / Downgrade Strategy
+
+Existing resources omit the new fields. Test an existing resource before and after a catalog upgrade, and test preserving
+configured lists across served API versions. Before enabling the preview, define the supported catalog and operand upgrade order
+and how to diagnose a downgrade to a version unable to honor the filters.
+
+## Version Skew Strategy
+
+Enable the preview in the OpenShift catalog and in the standalone overlay only after an integration test of the
+selected operator and operand builds demonstrates that filtering applies to A and AAAA records and preserves
+non-address records. Record the tested operand image digest. The operator must withhold the arguments from an
+incompatible operand, including when an administrator overrides the image. The mechanism for establishing
+that compatibility is open for review.
+
+## Operational Aspects of API Extensions
+
+Validation is local to each ExternalDNS request and examines the two lists. The operator must distinguish invalid input,
+unavailable feature state, and an incompatible operand. An unavailable admission webhook can prevent updates to ExternalDNS resources.
+
+## Support Procedures
+
+Check the source type, selected Service types, and the addresses discovered for the Service. Inspect the stored ExternalDNS
+resource, the managed Deployment arguments, and its operand image. Compare the surviving targets with provider records and DNS answers.
+For a headless Service, verify that the expected address is available to the source before investigating CIDR matching.
