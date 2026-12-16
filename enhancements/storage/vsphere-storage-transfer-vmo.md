@@ -73,30 +73,51 @@ It should be noted that - this enhancement on purpose omits some implementation 
 
 Without being too verbose following is plan details about how CNS migration of volumes between vCenters will work using VMO:
 
-1. When VMO has storage migration enabled via `VmwareCloudFoundationMigration.spec.migrateStorage` opt-in, user *must* start the migration by setting `VmwareCloudFoundationMigration.spec.state` to `Planning` . Setting it directly to `Running` will result in condition `PlanningRequired` on VCFM (short for `VmwareCloudFoundationMigration` ) object.  See section [Why VCFM must start in Planning phase](#why-vcfm-must-start-in-planning-phase-for-storage-migration).
+1. With `VmwareCloudFoundationMigration.spec.migrateStorage` enabled, set
+   `spec.state: Planning` and wait for `StoragePlanned=True` with reason
+   `Completed` before setting `Running`. Skipping Planning reports
+   `Ready=False` with reason `PlanningRequired`. See [why Planning is
+   required](#why-vcfm-must-start-in-planning-phase-for-storage-migration).
 
 2. At this stage customer is expected to specify `failureDomainMappings`, `storageClassMapping` if required in VCFM object. See API changes below for more information. This is required so as we can accurately map source and target vcenter deployment targets.
 
 3. Once VMO is in `Planning` mode - VMO will create a inventory of vSphere-backed PVCs per namespace, resolves
    target failure domains and the volume mover, and reports blockers through a `StorageWorkloadMigration` object in each affected namespace. See API changes below for more details.
 
-4. VMO only starts executing storage migration bits, after VMO has successfully configured multi-site and workers are successfully running in target vCenter. We will have to split `ensureWorkloadMigrated` to start storage migration after workers in target vcenter are ready.
-   To distinguish workers on different vCenters and facilitate namespace node
-   selectors, VMO labels each source Node and MachineSet with
-   `migration.openshift.io/site: <migration-uid>-source`, and each target Node
-   and MachineSet with `migration.openshift.io/site: <migration-uid>-target`.
+4. After the migration enters `Running`, VMO configures multi-site and
+   reuses worker preparation from `ensureWorkloadMigrated` without retiring
+   source workers. VMO labels source and target Nodes and MachineSets with
+   `migration.openshift.io/site`, set
+   to `<migration-uid>-source` or `<migration-uid>-target`. Before opening
+   target workers to scheduling, VMO must verify that workloads can only
+   land where their source volumes can attach or fence target workers from
+   those workloads. Otherwise, a Pod evicted during precopy could land on a
+   target worker that cannot mount its source volume. A target-worker taint
+   must still let required OpenShift components become ready. A scheduling
+   gate for affected Pods or customer-managed quiescence without precopy
+   are alternatives.
 
-5. After the customer sets the migration to `Running`, VMO waits for ready, schedulable target capacity, prepares target volumes, and performs optional precopy. Each namespace then reaches `AwaitingQuiesce` and this state is recorded in that namespaces' `StorageWorkloadMigration` object. 
+5. During `Running`, VMO continues to discover source PVCs, including in
+   newly discovered namespaces, and creates or updates the affected
+   `StorageWorkloadMigration` objects. A blocker pauses the affected
+   namespace and prevents VMO from draining or deleting source workers.
+   Other namespaces can continue.
 
-6. The customer stops all consumers, suspends mechanisms that could recreate writers, and sets `spec.actions.finalCopyApproved: true` in `StorageWorkloadMigration` object. VMO independently verifies quiescence and attachments before the authoritative final copy.
+6. Once target capacity is ready and schedulable, VMO revalidates the
+   namespace, prepares target volumes, and performs optional precopy.
+   Each namespace reports `AwaitingQuiesce` on its
+   `StorageWorkloadMigration` object.
 
-7. VMO performs and verifies the final copy of every inventoried, supported
+7. The customer stops all consumers, suspends mechanisms that could recreate writers, and sets `spec.actions.finalCopyApproved: true` in `StorageWorkloadMigration` object. VMO independently verifies quiescence and attachments before the authoritative final copy.
+
+8. VMO performs and verifies the final copy of every inventoried, supported
    vSphere-backed PVC while the namespace remains quiesced. Only after all
    copies are verified does VMO release the transfer Pods and attachments and
-   rebind the original PVC names to target PVs. VMO then reports
-   `AwaitingPlacementUpdate` and waits for the customer to update placement.
+   rebind the original PVC names to target PVs. VMO checks the target bindings
+   after cutover, then reports `AwaitingPlacementUpdate` and waits for the
+   customer to update placement.
 
-8. At `AwaitingPlacementUpdate`, the customer adds the published target-site constraint to the Namespace's `openshift.io/node-selector`, preserving unrelated constraints. For example:
+9. At `AwaitingPlacementUpdate`, the customer adds the published target-site constraint to the Namespace's `openshift.io/node-selector`, preserving unrelated constraints. For example:
 
 
     ```yaml
@@ -107,24 +128,23 @@ Without being too verbose following is plan details about how CNS migration of v
     ```
    
 
-9. VMO validates placement before reporting `ReadyForResume` in `StorageWorkloadMigration` object, which means customer can at this point resume the workloads. 
+10. VMO validates placement before reporting `ReadyForResume` in `StorageWorkloadMigration` object, which means customer can at this point resume the workloads.
    
-10. The customer resumes workloads through their authoritative configuration. VMO checks target
-    placement, volume handles, attachments, and readiness and set `StorageWorkloadMigration` to
-    `Validating`. At this point - VMO still needs to remove temporary namespace selectors
-    which were added to support CNS volume movement, because we do not want to keep them in long
-    term. But before we do that we must ask customer to validate everything and once customer sets
-    `validationApproved`  in `StorageWorkloadMigration` object, VMO enters
-    `StorageWorkloadMigration` object to `AwaitingPlacementCleanup`.
+11. The customer resumes workloads through their authoritative configuration.
+    VMO checks target placement, volume handles, attachments, and readiness,
+    and reports `Validating`. After validation succeeds and the customer sets
+    `spec.actions.validationApproved: true`, VMO reports
+    `WorkloadMigrationComplete`. Source worker retirement can proceed once
+    all affected namespaces reach that point.
 
-11. VMO will not automatically remove namespace selector that was added to customers namespaces and
-    once `StorageWorkloadMigration` enters `AwaitingPlacementCleanup`  - customers are expected to
-    remove those selectors from their namespaces. VMO will remove any such selector from Openshift
-    system namespaces automatically. Once all such dependencies on labels added in step#4 are
-    removed - VMO will automatically remove the label from namespaces and `Succeeded` phase in
-    `StorageWorkloadMigration` object.
+12. After the source workers are gone, VMO reports `AwaitingPlacementCleanup`.
+    The customer removes the temporary target-site selector from workload
+    Namespaces, preserving unrelated constraints. VMO removes its temporary
+    selectors from supported OpenShift system Namespaces. Once no Namespace
+    selectors depend on the migration site labels, VMO removes those labels
+    from Nodes and MachineSets and reports `Succeeded`.
 
-12. Removal of data from source vCenter is optional at this stage and will be targeted in next phase.
+13. Removal of data from source vCenter is optional at this stage and will be targeted in next phase.
 
 
 We execute these steps for every namespace that has pods/pvcs that are using vSphere CSI volumes.
@@ -169,7 +189,11 @@ spec:
 
 If VMO can't map every vSphere PV/PVC in the cluster to a datastore in target vCenter VMO will block migration during planning phase.
 
-It should be noted that - customers can edit `spec.Storage.*` while migration object remains in `Pending` or `Planning` phase. Once migration enters `Running` phase, editing those fields is unsupported.
+The API server allows adding, editing, or removing `spec.storage` only before
+`status.startTime` is set and when both the old and new `spec.state` are
+`Pending` or `Planning`. Submit storage edits before switching to `Running`.
+If migration has not started, you can switch back to `Planning` without
+changing storage, then edit the storage settings and review the updated plan.
 
 #### StorageWorkloadMigration
 
@@ -238,7 +262,14 @@ status:
       uid: <statefulset-uid>
 ```
 
-VMO revalidates this inventory when the migration changes to `Running` and again before each disruptive transition. A new or replaced PVC or PV invalidates the affected plan and blocks progress until Planning is repeated.
+VMO revalidates this inventory when the migration changes to `Running`,
+before precopy, and before each disruptive transition. Newly discovered
+or changed volumes are replanned from their current identities while the
+namespace is still in `Planning`, including during `Running`. After a
+namespace starts execution, inventory changes must preserve existing copy
+and cutover checkpoints. A new or replaced PVC or PV invalidates the
+affected plan; VMO requires a fresh plan for the affected volume before
+continuing and never adopts a same-name replacement into an existing copy.
 
 `status.consumers` is informational. It lists the workload controllers observed consuming the
 namespace's PVCs, so the customer knows what to stop and resume, and VMO knows which workloads to
@@ -412,17 +443,18 @@ equivalent verification and recovery design before VMO can admit it.
   request an OpenShift Product Security review of the CRDs, approval
   permissions, and transfer Pod configuration. Reserve `VolumeCopy` writes
   and migration status writes for VMO, and keep approvals restricted to
-  authorized migration administrators. If approvals are delegated, admission must restrict edits
-  to `StorageWorkloadMigration.spec.actions`; RBAC alone cannot do this.
+  authorized migration administrators. If approvals are delegated, admission
+  must restrict edits to `StorageWorkloadMigration.spec.actions`; RBAC alone
+  cannot do this.
   Require read-only source mounts, a dedicated ServiceAccount with the
   minimum SCC privileges, and authenticated, encrypted transport with
   per-pass credentials. Verify that namespace users cannot take over the
   transfer identity, Pods, credentials, or endpoints under OpenShift
   admission and NetworkPolicy.
 
-VMO records PVC/PV UIDs and volume handles, revalidates inventory when entering
-`Running` and before disruptive transitions, and requires Planning again for new
-or replaced volumes. It never adopts a same-name object with a different UID.
+VMO records PVC/PV UIDs and volume handles and revalidates inventory when
+entering `Running`, before precopy, and before disruptive transitions. It
+never adopts a same-name object with a different UID.
 Customer approvals do not bypass identity, placement, attachment, or writer
 checks. Source cleanup requires separate approval after validation and rollback
 retention, unless explicit early cleanup acknowledgement applies.
@@ -462,6 +494,9 @@ At this stage, I don't know how much we will be able to automate via e2e. But we
 
 Also exercise the safety checks:
 
+- Add a namespace or PVC after entering `Running` and verify that VMO
+  refreshes the inventory. Verify that a blocker pauses only the affected
+  namespace and prevents retirement of source workers.
 - Corrupt a target after final copy, report success for an old pass, and
   exercise loss of quiescence during verification. In each case, verify
   that no PVC in the namespace is rebound.
@@ -505,8 +540,8 @@ We may want to backport this operator to older versions of Openshift as long as 
 supplemental. Conditions report blockers and retries within the current phase.
 Retriable waits keep their phase; unrecoverable errors enter `Failed` and require
 explicit recovery. Observed workload consumers are informational; safety checks
-use PVC/PV identities, Pods, and VolumeAttachments. VMO observes customer-applied
-Namespace selectors and never writes them itself.
+use PVC/PV identities, Pods, and VolumeAttachments. VMO observes
+customer-applied selectors on workload Namespaces and does not edit them.
 
 ### Monitoring and Observability
 
