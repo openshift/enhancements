@@ -27,9 +27,10 @@ superseded-by:
 
 ## Summary
 
-HostedCluster creation waits for cloud infrastructure and DNS, control-plane startup, workers, and guest operators in sequence. This proposal overlaps work that can start safely earlier,
-preserves dependency order during upgrades, and keeps NodePool `RolloutHash` stable as endpoint status becomes complete. Round 0 results from prototype [PR #10551](https://github.com/openshift/hypershift/pull/10551)
-show 19% to 34% lower completion times across five tested HyperShift platform jobs. It adds no Kubernetes API and isolates the worker Ignition hash change behind an upgrade gate.
+HostedCluster creation serializes infrastructure, DNS, control-plane startup, workers, and guest operators. This proposal overlaps safe startup work,
+preserves upgrade ordering, and keeps NodePool `RolloutHash` stable as endpoint status becomes complete.
+Prototype [PR #10551](https://github.com/openshift/hypershift/pull/10551) shows 19% to 34% faster completion in five platform jobs.
+The 12 PRs comprise six bootstrap changes, five parallel CPO startup changes, and one isolated worker HAProxy change. No API changes are proposed.
 
 ## Motivation
 
@@ -47,7 +48,7 @@ gantt
     KAS and serial CPO operators      :crit, cpo, after core, 04:00
     NodePool, then HCCO and CVO        :crit, finish, after cpo, 05:00
 
-    section Phases 2 to 4
+    section Proposed startup
     LB and event-driven DNS            :infra, 00:00, 01:45
     Pre-infra control-plane work       :active, pre, 00:00, 02:30
     KAS apply and Wave 2 start         :active, waves, after infra, 02:30
@@ -66,11 +67,11 @@ gantt
 - Reduce median creation time on the measured paths and move common creates toward eight minutes.
 - Start infrastructure-independent control-plane work and worker provisioning before KAS readiness.
 - Preserve valid ignition URLs and keep NodePool `RolloutHash` stable across Route and LoadBalancer publication when both resolve to the same API endpoint.
-- Enforce dependency order after a component's initial rollout. Keep Phases 2 and 3 free of worker rollout inputs.
+- Enforce dependency order after a component's initial rollout. Keep bootstrap and parallel control-plane changes free of worker rollout inputs. Gate the worker HAProxy change separately.
 
 ### Non-Goals
 
-- Phase 0 and 1 fixes, including the `kas-bootstrap` three-minute timeout and Loki `event-exporter` change `openshift/release#90594`.
+- Separate fixes, including the `kas-bootstrap` timeout and Loki `event-exporter` change `openshift/release#90594`, are outside this bootstrap design.
 - Upstream `openshift/cluster-monitoring-operator#3198`, already merged, and E2E sharding or dump tooling that ships independently.
 - New APIs or feature gates. Standalone OpenShift, SNO, and MicroShift are out of scope.
 
@@ -146,7 +147,7 @@ flowchart TB
 
 Wave 2 gives each component an HCP copy and ApplyProvider, while sharing synchronized Secret and ConfigMap caches. If `IgnitionPayloadSystem` is enabled, HO owns ignition components and CPO omits its legacy ignition server.
 
-Phase 2 has six zero-worker-rollout PRs:
+#### Bootstrap responsiveness (six PRs, zero worker rollouts)
 
 - ExternalDNS `--events` with `--min-event-sync-interval=5s`.
 - Authoritative DNS in `support/netutil`, cross-zone CNAME fallback, and a two-second retry for missing ignition dependencies.
@@ -155,7 +156,9 @@ Phase 2 has six zero-worker-rollout PRs:
 - Two-second HO not-ready retries and early AWS OIDC S3 upload after `sa-signing-key` appears.
 - Start NodePool VMs from `HostedCluster.status.controlPlaneEndpoint` before kubeconfig exists, preserve the same endpoint in `RolloutHash`.
 
-Phase 3 has five zero-worker-rollout PRs with a maximum dependency depth of three:
+#### Parallel control-plane startup (five PRs, zero worker rollouts)
+
+The dependency stack is at most three PRs deep.
 
 - `ignition-server` retries missing dependencies after two seconds, validates machine-config-server (MCS) API URLs such as `https://:0`, checks cloud-config content before image extraction, and extracts multiple OCI files in one pass. Different image references can download concurrently.
 - `availability-prober` queries only required GroupVersions. `token-minter` signs an offline RS256 JWT and switches to TokenRequest after KAS starts.
@@ -197,7 +200,7 @@ sequenceDiagram
 
 The prototype uses a one-hour default JWT lifetime. Two-second retries apply while the signing key is missing. After writing an offline token, `token-minter` retries KAS every ten seconds. Confirm the intended online retry interval.
 
-#### Phase 4 worker change
+#### Worker HAProxy tuning (one isolated PR)
 
 The isolated worker `apiserver-haproxy` PR changes DNS negative-cache hold from 5m to 5s, health checks from 10s to 2s, `fall` from 3 to 15, and `rise` from 3 to 1. It changes the full worker Ignition hash. Treat it as rollout-impacting and require `e2e-aws-upgrade-hypershift-operator`.
 
@@ -205,36 +208,36 @@ The prototype excludes HAProxy from `RolloutHash()`, although full `Hash()` chan
 
 #### PR stack and rollout boundary
 
-The plan has 12 PRs. Phases 2 and 3 add no worker rollout inputs. The longest Phase 3 chain is three PRs, Phase 4 is isolated and upgrade-gated.
+The plan has 12 PRs. The first two delivery groups add no worker rollout inputs. The longest control-plane dependency chain is three PRs. The worker HAProxy change is isolated and upgrade-gated.
 
 ```mermaid
 flowchart LR
-    subgraph P2["Phase 2: 6 PRs, zero worker rollouts"]
-        p21["P2.1 DNS events"]
-        p22["P2.2 Authoritative DNS"]
-        p23["P2.3 HCCO parallel"]
-        p24["P2.4 OVN pre-pull"]
-        p25["P2.5 HO and AWS OIDC"]
-        p26["P2.6 NodePool early start"]
+    subgraph B["Bootstrap responsiveness: 6 PRs, zero worker rollouts"]
+        b1["ExternalDNS events"]
+        b2["Authoritative DNS"]
+        b3["Parallel HCCO"]
+        b4["OVN pre-pull"]
+        b5["HO retries and AWS OIDC"]
+        b6["Early NodePool start"]
     end
 
-    subgraph P3["Phase 3: 5 PRs, zero worker rollouts"]
-        p31["P3.1 Ignition and OCI"]
-        p32["P3.2 Prober and token"]
-        p33["P3.3 Framework"]
-        p34["P3.4 CPO waves"]
-        p35["P3.5 CPOv2 and CVO"]
-        p31 --> p34
-        p33 --> p34
-        p32 --> p35
-        p33 --> p35
-        p34 --> p35
+    subgraph C["Parallel CPO startup: 5 PRs, zero worker rollouts"]
+        c1["Ignition and OCI"]
+        c2["Prober and token-minter"]
+        c3["Component framework"]
+        c4["CPO pre-infra and waves"]
+        c5["CPOv2 and CVO"]
+        c1 --> c4
+        c3 --> c4
+        c2 --> c5
+        c3 --> c5
+        c4 --> c5
     end
 
-    subgraph P4["Phase 4: isolated rollout gate"]
-        p41["P4.1 Worker HAProxy hash"]
+    subgraph W["Worker HAProxy: 1 isolated rollout gate"]
+        w1["Worker Ignition hash"]
         gate["AWS operator-upgrade E2E"]
-        p41 --> gate
+        w1 --> gate
     end
 ```
 
@@ -246,7 +249,7 @@ flowchart LR
 | Parallel work increases API and registry load. | Cap Wave 2 at eight and isolate each component's mutable state. |
 | Bootstrap emits an invalid URL. | Validate MCS URLs and cloud-config hashes before serving ignition. |
 | Endpoint status creates a false worker rollout. | Hash the same resolved endpoint before and after kubeconfig appears. |
-| Phase 4 changes worker bootstrap data. | Isolate the PR and require the AWS operator-upgrade E2E gate. |
+| Worker HAProxy changes worker bootstrap data. | Isolate the PR and require the AWS operator-upgrade E2E gate. |
 
 ### Drawbacks
 
@@ -267,9 +270,9 @@ Concurrency adds startup states and short-lived API and registry load. Earlier V
 ## Test Plan
 
 - Unit tests cover authoritative DNS and CNAME fallback, URL and cloud-config validation, OCI extraction, targeted discovery, offline JWT and label fallback, dependency ordering, caches, and rollout-hash stability.
-- Run the five platform E2E jobs, N-1 to N upgrade jobs, and `e2e-aws-upgrade-hypershift-operator` before Phase 4.
+- Run the five platform E2E jobs, N-1 to N upgrade jobs, and `e2e-aws-upgrade-hypershift-operator` before the worker HAProxy change.
 - After CMO #3198 and Loki #90594 enter the payload, run three timing rounds and record commit, job, endpoint, sample count, and median.
-- Confirm Phases 2 and 3 replace no workers during endpoint publication. Validate Phase 4 on its target branch.
+- Confirm bootstrap and parallel control-plane changes replace no workers during endpoint publication. Validate worker HAProxy behavior on its target branch.
 
 ## Graduation Criteria
 
@@ -279,7 +282,7 @@ This internal change has no feature gate. Use these criteria as release gates.
 
 - Unit and platform E2E jobs pass.
 - Three post-CMO and post-Loki rounds show lower medians on each measured path.
-- Upgrade ordering holds. Phases 2 and 3 replace no workers, and Phase 4 passes its upgrade gate.
+- Upgrade ordering holds. The first 11 PRs replace no workers, and the worker HAProxy PR passes its upgrade gate.
 
 ### Tech Preview -> GA
 
@@ -293,11 +296,13 @@ Not applicable. This proposal deprecates no feature.
 
 ## Upgrade / Downgrade Strategy
 
-No API or persistent state changes. On initial install, `UpgradeOnlyDependencies` allows selected components to start with KAS. Once a component reports a version, CPO enforces its dependencies during upgrades. Older CPO images without the capability label receive no offline flags. Rollback restores the previous HO and CPO behavior. Keep Phase 4 isolated because it changes worker bootstrap data.
+No API or persistent state changes. On initial install, `UpgradeOnlyDependencies` allows selected components to start with KAS.
+Once a component reports a version, CPO enforces its dependencies during upgrades. Older CPO images without the capability label receive no offline flags.
+Rollback restores the previous HO and CPO behavior. Keep the worker HAProxy PR isolated because it changes worker bootstrap data.
 
 ## Version Skew Strategy
 
-HO gates offline flags on the CPO image label. An older image without the label remains online-only. `UpgradeOnlyDependencies` retains ordering while component versions differ. Test Phase 4 against each target branch's rollout policy.
+HO gates offline flags on the CPO image label. An older image without the label remains online-only. `UpgradeOnlyDependencies` retains ordering while component versions differ. Test the worker HAProxy change against each target branch's rollout policy.
 
 ## Operational Aspects of API Extensions
 
@@ -307,7 +312,7 @@ Not applicable. No API extension or new API-server dependency is added. Existing
 
 Inspect HostedCluster and HostedControlPlane conditions, CPO component availability, HO/CPO/HCCO logs, ExternalDNS logs and records, and `token-minter` logs. Offline-token retries mean KAS has not accepted online requests. Missing namespace and ignition dependencies retry after five and two seconds.
 
-For worker replacement, inspect NodePool rollout status and determine whether a spec change or Phase 4 payload caused it. Follow [NodePool Rollout Control](/enhancements/hypershift/predictable-nodepool-rollout-control.md).
+For worker replacement, inspect NodePool rollout status and determine whether a spec change or worker HAProxy payload caused it. Follow [NodePool Rollout Control](/enhancements/hypershift/predictable-nodepool-rollout-control.md).
 
 ## Infrastructure Needed
 
