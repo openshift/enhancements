@@ -13,7 +13,7 @@ api-approvers:
   - "@tgeer" ## approver for cert-manager component
   - "@mytreya-rh"
 creation-date: 2026-02-06
-last-updated: 2026-09-21
+last-updated: 2026-11-28
 tracking-link:
   - https://issues.redhat.com/browse/CM-917
 see-also:
@@ -116,7 +116,7 @@ management, trust distribution, and policy enforcement on OpenShift.
   part of the operator's bundle at operator installation time (see [CRD Management](#crd-management)).
 - Support configurable signer names for approval scope.
 - Dynamic RBAC configuration based on signer names.
-- Provide trust-manager integration via an `approverPolicy` field on the `TrustManager` CR so that, by
+- Provide trust-manager integration via `webhookTLS.approverPolicy` on the `TrustManager` CR so that, by
   default, trust-manager's webhook certificate can be approved by approver-policy when the built-in
   auto-approver is disabled.
 - Release as TechPreview behind the operator's `ApproverPolicyManager` feature gate.
@@ -706,61 +706,59 @@ oc get certmanager cluster -o jsonpath='{.status.autoApproverDisabled}'
 > the full problem description and controller behavior, see the
 > [Interaction with Trust-Manager](#interaction-with-trust-manager) section.
 
-A new `approverPolicy` field is added to `TrustManagerConfig` to support integration with approver-policy
-for trust-manager's webhook TLS certificate approval:
+The `spec.trustManagerConfig.webhookTLS.approverPolicy.managementState` field controls whether the operator
+manages the policy and RBAC for trust-manager's webhook certificate. It defaults to `Managed`; `Unmanaged`
+leaves approval management to the administrator. The approver-policy operand is configured separately
+through `ApproverPolicyManager`.
+
+`TrustManagerConfig.WebhookTLS` and `WebhookTLSConfig` already exist. The excerpts below show the
+approver-policy configuration and its defaulting within those existing types; unrelated fields are omitted.
 
 ```golang
-// TrustManagerConfig defines configuration specific to trust-manager.
+// TrustManagerConfig configures the trust-manager operand's behavior.
 type TrustManagerConfig struct {
 	// ... existing fields ...
 
-	// approverPolicy configures the integration with approver-policy for trust-manager's
-	// webhook TLS certificate approval.
-	//
-	// When the cert-manager operator automatically disables the built-in auto-approver
-	// (triggered by the ApproverPolicyManager CR becoming ready), trust-manager's webhook
-	// CertificateRequest will have no approver. By default (managementState: Managed), the
-	// trust-manager-controller handles this automatically: it watches the CertManager CR's
-	// AutoApproverDisabled status field and creates or removes a CertificateRequestPolicy,
-	// ClusterRole, and ClusterRoleBinding that allow approver-policy to approve trust-manager's
-	// webhook certificate, in lockstep with whether the built-in approver is currently disabled.
-	//
+	// webhookTLS configures the cert-manager Certificate used for the
+	// trust-manager validating webhook serving certificate.
+	// Default {} lets approverPolicy.managementState default to Managed even when
+	// webhookTLS is omitted.
+	// +kubebuilder:default:={}
 	// +kubebuilder:validation:Optional
 	// +optional
-	ApproverPolicy ApproverPolicyWebhookConfig `json:"approverPolicy,omitempty"`
+	WebhookTLS WebhookTLSConfig `json:"webhookTLS,omitempty"`
 }
 
-// ApproverPolicyWebhookConfig configures the approver-policy integration for
-// trust-manager's webhook TLS certificate.
-type ApproverPolicyWebhookConfig struct {
-	// managementState controls whether the trust-manager-controller automatically manages the
-	// CertificateRequestPolicy and RBAC resources needed for approver-policy to approve
-	// trust-manager's webhook TLS certificate.
-	//
-	// Managed (default): the trust-manager-controller watches the CertManager CR's
-	// AutoApproverDisabled field and reconciles toward it:
-	//   - AutoApproverDisabled=true (built-in approver disabled, e.g. an ApproverPolicyManager
-	//     CR is Ready): creates a CertificateRequestPolicy, ClusterRole, and ClusterRoleBinding.
-	//     The ClusterRoleBinding is bound to the cert-manager ServiceAccount (always
-	//     "cert-manager" in the "cert-manager" namespace — hardcoded by the operator, not
-	//     configurable).
-	//   - AutoApproverDisabled=false (default zero value): any previously created CertificateRequestPolicy, ClusterRole, and ClusterRoleBinding are deleted. The
-	//     built-in approver is active in this state, so trust-manager does not need approver-policy's involvement.
-	//
-	// Unmanaged: the trust-manager-controller does not create, update, or delete any policy or
-	// RBAC resources, and does not watch the CertManager CR. 
-  // The cluster administrator
-	// is fully responsible for creating any CertificateRequestPolicy and RBAC needed for
-	// trust-manager's webhook certificate to be approved.
-	//
+// WebhookTLSConfig configures the trust-manager webhook TLS certificate.
+type WebhookTLSConfig struct {
+	// ... existing fields ...
+
+	// approverPolicy configures approval of trust-manager's webhook TLS certificate.
+	// By default, the operator manages the CertificateRequestPolicy and RBAC needed
+	// by approver-policy when CertManager reports autoApproverDisabled=true.
+	// Default {} lets managementState default to Managed when approverPolicy is omitted.
+	// +kubebuilder:default:={}
+	// +kubebuilder:validation:Optional
+	// +optional
+	ApproverPolicy ApproverPolicyConfig `json:"approverPolicy,omitempty"`
+}
+
+// ApproverPolicyConfig configures approval of trust-manager's webhook TLS certificate.
+type ApproverPolicyConfig struct {
+	// managementState controls whether the operator manages the webhook's approval
+	// policy and RBAC. Managed (default) creates these resources when CertManager's
+	// status.autoApproverDisabled is true and removes them when it is false or the
+	// CertManager CR is absent. The binding always uses the cert-manager ServiceAccount
+	// in the cert-manager namespace.
+	// Unmanaged leaves existing resources untouched, ignores CertManager changes,
+	// and performs no approver-policy checks. The administrator manages approval.
 	// +kubebuilder:default:="Managed"
-	// +kubebuilder:validation:Enum:=Managed;Unmanaged
+	// +kubebuilder:validation:Optional
 	// +optional
 	ManagementState ApproverPolicyManagementState `json:"managementState,omitempty"`
 }
 
-// ApproverPolicyManagementState defines whether the trust-manager-controller automatically
-// manages the approver-policy integration resources for trust-manager's webhook certificate.
+// ApproverPolicyManagementState controls management of webhook approval resources.
 // +kubebuilder:validation:Enum:=Managed;Unmanaged
 type ApproverPolicyManagementState string
 
@@ -843,16 +841,16 @@ type ApproverPolicyManagerSpec struct {
 	// approverPolicyConfig configures the approver-policy operand's behavior.
 	// +kubebuilder:validation:Required
 	// +required
-	ApproverPolicyConfig ApproverPolicyConfig `json:"approverPolicyConfig"`
+	ApproverPolicyConfig ApproverPolicyManagerConfig `json:"approverPolicyConfig"`
 
 	// controllerConfig configures the operator's behavior for resource creation.
 	// +kubebuilder:validation:Optional
 	// +optional
-	ControllerConfig ApproverPolicyControllerConfig `json:"controllerConfig,omitempty"`
+	ControllerConfig ApproverPolicyManagerControllerConfig `json:"controllerConfig,omitempty"`
 }
 
-// ApproverPolicyConfig configures the approver-policy operand's behavior.
-type ApproverPolicyConfig struct {
+// ApproverPolicyManagerConfig configures the approver-policy operand's behavior.
+type ApproverPolicyManagerConfig struct {
 	// logLevel configures the verbosity of approver-policy logging.
 	// +kubebuilder:default:=1
 	// +kubebuilder:validation:Minimum:=1
@@ -925,9 +923,9 @@ type ApproverPolicyConfig struct {
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 }
 
-// ApproverPolicyControllerConfig configures the operator's behavior for
+// ApproverPolicyManagerControllerConfig configures the operator's behavior for
 // creating approver-policy resources.
-type ApproverPolicyControllerConfig struct {
+type ApproverPolicyManagerControllerConfig struct {
 	// labels to apply to all resources created for the approver-policy deployment.
 	// These labels are in addition to the default labels added by the operator.
 	// This field can have a maximum of 20 entries.
@@ -1414,7 +1412,7 @@ Below are example static manifests used for creating required resources for inst
   cert-manager `Certificate` resource to provision its webhook TLS. When the built-in approver is
   automatically disabled (triggered by the `ApproverPolicyManager` CR), trust-manager's webhook `CertificateRequest`
   will have no approver unless the required `CertificateRequestPolicy` and RBAC exist.
-  - Mitigation: A new `approverPolicy` field on the TrustManager CR defaults to `managementState: Managed`,
+  - Mitigation: `webhookTLS.approverPolicy` on the TrustManager CR defaults to `managementState: Managed`,
     under which the trust-manager-controller automatically creates the `CertificateRequestPolicy` and RBAC
     resources exactly when the `CertManager` CR's `AutoApproverDisabled` status field is `true` — no
     manual coordination between the two CRs is required in the common case. Users who prefer full manual
@@ -1466,7 +1464,8 @@ helm upgrade trust-manager oci://quay.io/jetstack/charts/trust-manager \
   --set app.webhook.tls.approverPolicy.certManagerServiceAccount=cert-manager
 ```
 
-When `enabled=true`, the Helm chart creates three additional resources:
+When `enabled=true`, the Helm chart creates an approval policy and its RBAC. The operator uses the same
+three-resource arrangement. With the default webhook issuer, its resources are:
 
 1. **CertificateRequestPolicy** (`trust-manager-policy`):
    ```yaml
@@ -1482,11 +1481,16 @@ When `enabled=true`, the Helm chart creates three additional resources:
        dnsNames:
          values: ["trust-manager.cert-manager.svc"]
          required: true
+       usages:
+         - digital signature
+         - key encipherment
      selector:
        issuerRef:
          name: trust-manager
          kind: Issuer
          group: cert-manager.io
+       namespace:
+         matchNames: ["cert-manager"]
    ```
 
 2. **ClusterRole** (`trust-manager-policy-role`):
@@ -1507,20 +1511,27 @@ When `enabled=true`, the Helm chart creates three additional resources:
 - `clusterrole_trust-manager-policy-role.yml`
 - `clusterrolebinding_trust-manager-policy-binding.yml`
 
+These manifests are generated by `hack/update-trust-manager-manifests.sh` and loaded from bindata by
+the trust-manager controller.
+
 #### Proposed Operator Handling: Reactive API Field on TrustManager CR, Watching `AutoApproverDisabled`
 
-We use an API field (`managementState`) on the TrustManager CR that defaults to `Managed`. Under `Managed`,
+The API field `spec.trustManagerConfig.webhookTLS.approverPolicy.managementState` defaults to `Managed`,
+including when `webhookTLS` or `approverPolicy` is omitted. Under `Managed`,
 the trust-manager-controller **watches the `CertManager` CR's `AutoApproverDisabled` status field** and
 reconciles the `CertificateRequestPolicy`, `ClusterRole`, and `ClusterRoleBinding` resources to match it —
 creating them when the built-in approver is disabled, and removing them when it is active again. With both operands enabled using default settings, trust-manager's webhook
 certificate is approved automatically, with no additional user action.
 
-Setting `managementState: Unmanaged` opts out entirely: the controller does not create, update, or delete any
-policy/RBAC resources, and does not watch `AutoApproverDisabled`. This is a no-op with zero proactive
-checks — the TrustManager CR is never marked `Degraded` because of anything related to approver-policy. Users
-who want to author their own `CertificateRequestPolicy`/RBAC should use `Unmanaged`.
+Setting `managementState: Unmanaged` stops automatic policy/RBAC management. The controller leaves
+existing resources untouched and performs no proactive approver-policy checks. Administrators are
+responsible for managing the policy and RBAC needed for webhook certificate approval.
 
-The API definition for the new `approverPolicy` field on `TrustManagerConfig` is described in
+Existing policy/RBAC resources can continue approving requests while Unmanaged. Administrators can
+take over or remove them. Switching back to `Managed` resumes reconciliation against the current
+`autoApproverDisabled` value.
+
+The API definition for `webhookTLS.approverPolicy` is described in
 [Changes to Existing TrustManager CR](#2-changes-to-existing-trustmanager-cr).
 
 > **Note**: The upstream Helm chart exposes both `certManagerNamespace` and `certManagerServiceAccount`
@@ -1531,11 +1542,11 @@ The API definition for the new `approverPolicy` field on `TrustManagerConfig` is
 
 **Trust-manager-controller behavior matrix:**
 
-| `approverPolicy.managementState` | `CertManager` CR `AutoApproverDisabled` field | Controller behavior                                                                                                                                                                                   |
-| -------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Unmanaged`                      | *(not checked)*                               | **No-op** — no watches, no checks, no policy/RBAC resources created, updated, or deleted. User is fully responsible for their own resources.                                                          |
-| `Managed` (default)              | `true`                                        | **Create/ensure present**: `CertificateRequestPolicy` + `ClusterRole` + `ClusterRoleBinding` (bound to `cert-manager` SA, hardcoded).                                                                 |
-| `Managed` (default)              | `false` (default zero value)                  | **Delete/ensure absent**: `CertificateRequestPolicy` + `ClusterRole` + `ClusterRoleBinding`, if previously created. The built-in approver is active in this state, so these resources are not needed. |
+| `webhookTLS.approverPolicy.managementState` | `CertManager/cluster` state                  | Controller behavior                                                                   |
+| ------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `Unmanaged`                                 | Not read                                     | Leave policy/RBAC untouched; the administrator manages approval.                      |
+| `Managed` (default)                         | `autoApproverDisabled=true`                  | Create or reconcile the policy, ClusterRole, and ClusterRoleBinding.                  |
+| `Managed` (default)                         | `autoApproverDisabled=false`, or CR absent   | Delete the fixed-name policy/RBAC resources carrying the operator's managed-by label. |
 
 > Because `AutoApproverDisabled` is a plain boolean field, its Go zero value is `false`. A `CertManager` CR
 > that has not yet been fully reconciled (e.g. during bootstrap) will already present `false` — the safe,
@@ -1552,7 +1563,7 @@ This is a cross-CR read dependency for trust-manager-controller.
 **Why the trust-manager-controller owns this (not the approver-policy-controller or the cert-manager
 controller)**:
 - trust-manager owns its own webhook TLS lifecycle end-to-end.
-- Resources are cleaned up naturally when the TrustManager CR is deleted.
+- Deleting the TrustManager CR retains these resources for manual cleanup.
 - Follows the upstream pattern where these resources are part of the trust-manager Helm chart.
 - The approver-policy-controller has no knowledge of trust-manager and does not need to; it only needs to
   continue setting `AutoApproverDisabled` accurately on the `CertManager` CR, which trust-manager-controller treats as a read-only, well-defined signal.
@@ -1567,7 +1578,7 @@ Step 1: Deploy approver-policy
     .status.autoApproverDisabled=true on the CertManager CR
 
   → trust-manager-controller observes autoApproverDisabled=true (it is already watching this, since
-    approverPolicy.managementState defaults to Managed)
+    webhookTLS.approverPolicy.managementState defaults to Managed)
   → trust-manager-controller automatically creates CertificateRequestPolicy + ClusterRole + ClusterRoleBinding
   → trust-manager's webhook CertificateRequest is approved by approver-policy
 ```
@@ -1587,8 +1598,8 @@ Step 1: Deploy approver-policy
   together — `ApproverPolicyManager` → `CertManager.status.autoApproverDisabled` → `TrustManager`-owned
   RBAC — through implicit status watches rather than direct user action. The `autoApproverDisabled` field
   on the `CertManager` CR is the primary mitigation, giving administrators a single, observable signal for
-  the effective state. Setting `approverPolicy.managementState: Unmanaged` on the TrustManager CR fully
-  opts out of the downstream half of the chain.
+  the effective state. Setting `webhookTLS.approverPolicy.managementState: Unmanaged` stops automatic
+  reconciliation of the approval resources; administrators take responsibility for any retained resources.
 
 - **Cross-controller coordination complexity**: The cert-manager controller and `approver-policy-controller`
   must coordinate through CR status watches and finalizers rather than a single controller owning the
@@ -1671,7 +1682,7 @@ None
   8. Verify cert-manager auto-enables built-in approver and `autoApproverDisabled=false`
 - **Trust-Manager interaction tests:**
   - **Behavior matrix tests:**
-    - Verify that with `approverPolicy.managementState: Managed` (default) and no `CertManager` CR present
+    - Verify that with `webhookTLS.approverPolicy.managementState: Managed` (default) and no `CertManager` CR present
       (or `autoApproverDisabled` is `false`, the default), no `CertificateRequestPolicy` or RBAC resources are created.
     - Verify that when the `CertManager` CR's `autoApproverDisabled` field transitions to `true`, the
       trust-manager-controller (with `managementState: Managed`, the default) automatically creates
@@ -1679,10 +1690,8 @@ None
       TrustManager CR.
     - Verify that when `autoApproverDisabled` subsequently transitions back to `false` (e.g. the
       `ApproverPolicyManager` CR is deleted), the trust-manager-controller deletes those three resources.
-    - Verify that with `approverPolicy.managementState: Unmanaged`, no policy/RBAC resources are created or
-      deleted regardless of `autoApproverDisabled`'s value, and the TrustManager CR is never marked
-      `Degraded` because of `autoApproverDisabled`, missing policy resources, or the approver-policy
-      Deployment/CRD state.
+    - Verify that with `webhookTLS.approverPolicy.managementState: Unmanaged`, no policy/RBAC resources are created,
+      updated, or deleted, and no proactive approver-policy checks are performed.
     - Verify that flipping `managementState` from `Managed` to `Unmanaged` while the three resources exist
       does **not** delete them (they are simply no longer reconciled); flipping back to `Managed` resumes
       reconciling them against the current `autoApproverDisabled` value.
@@ -1754,15 +1763,13 @@ approver-policy will be supported for:
 - **Webhook TLS Issues**: If the approver-policy webhook TLS CA Secret cannot be created or managed,
   the webhook will not be available and `CertificateRequestPolicy` creation/updates will fail.
 
-- **Trust-Manager Webhook Certificate Blocked**: If an `ApproverPolicyManager` CR is present (causing the
-  built-in approver to be disabled) but `approverPolicy.managementState` on the TrustManager CR has been set
-  to `Unmanaged`, trust-manager's webhook `CertificateRequest` will not be approved automatically. With the
-  default `Managed` setting this does not occur, since the trust-manager-controller reacts to
-  `autoApproverDisabled` field automatically. Users who have intentionally set `Unmanaged` must create the
-  required `CertificateRequestPolicy` and RBAC out-of-band.
+- **Trust-Manager Webhook Certificate Blocked**: With the built-in approver disabled and
+  `webhookTLS.approverPolicy.managementState: Unmanaged`, administrators must ensure an applicable policy
+  and RBAC exist. Retained resources can continue approving requests; without an applicable policy,
+  webhook certificate requests remain pending.
 
 - **`CertManager` CR or `autoApproverDisabled` Field Not Yet Set**: If the trust-manager-controller
-  has not yet observed a `CertManager` CR (or the CR exists but controller has not yet written `autoApproverDisabled` on it — a narrow bootstrap window), `approverPolicy.managementState: Managed`
+  has not yet observed a `CertManager` CR (or the CR exists but controller has not yet written `autoApproverDisabled` on it — a narrow bootstrap window), `webhookTLS.approverPolicy.managementState: Managed`
   reads the field as `false` (Go zero value) and does not create the policy/RBAC resources. This is safe:
   the built-in approver is still active in that window, so trust-manager's certificate continues to be
   approved by it.
@@ -1829,8 +1836,9 @@ approver-policy will be supported for:
     name: cluster
   spec:
     trustManagerConfig:
-      approverPolicy:
-        managementState: Unmanaged
+      webhookTLS:
+        approverPolicy:
+          managementState: Unmanaged
       # ... other fields ...
   ```
 
@@ -1898,7 +1906,7 @@ approver-policy will be supported for:
 - Checking trust-manager's approver-policy integration state (should track the `autoApproverDisabled`
   field above when `managementState: Managed`, the default)
   ```bash
-  oc get trustmanager cluster -o jsonpath='{.spec.trustManagerConfig.approverPolicy.managementState}{"\n"}'
+  oc get trustmanager cluster -o jsonpath='{.spec.trustManagerConfig.webhookTLS.approverPolicy.managementState}{"\n"}'
   oc get certificaterequestpolicy trust-manager-policy 2>&1
   oc get clusterrole,clusterrolebinding trust-manager-policy-role trust-manager-policy-binding 2>&1
   ```
