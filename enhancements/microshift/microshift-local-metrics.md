@@ -137,10 +137,13 @@ criteria implicitly.
    observes the active files; the metrics collector does not participate in
    activation.
 
-Setting `metrics.status: Disabled` and restarting disables the listener. These
-settings use the normal startup-loaded configuration; this proposal introduces
-no hot reload. Enabling metrics does not change
-`certificates.forceRestartOnExpirationImminent` or any certificate lifetime.
+Setting `metrics.status: Disabled` and restarting disables the listener and
+excludes `microshift-metrics-serving` from the active managed certificate chains
+and rotation schedule. These settings use the normal startup-loaded
+configuration; this proposal introduces no hot reload. Enabling metrics does not
+change `certificates.forceRestartOnExpirationImminent` or any certificate
+lifetime; it adds `microshift-metrics-serving` to the managed serving
+certificates only while metrics are enabled.
 
 ### API Extensions
 
@@ -343,10 +346,12 @@ and verifies client certificates statically against MicroShift's
 `admin-kubeconfig-signer` CA. This authorizes MicroShift's existing
 `openshift-observability-client` and `admin-kubeconfig-client` certificates
 without depending on kube-apiserver or Kubernetes RBAC, while rejecting
-unauthenticated local users and workloads. Because `microshift-metrics-serving`
-is part of MicroShift's managed certificate chains, it is initialized before the
-listener starts, observed by the certificate collector, and renewed by the
-existing controlled renewal workflow.
+unauthenticated local users and workloads. `microshift-metrics-serving` is
+included in `NewChains` and initialized only when `metrics.status` is `Enabled`:
+when enabled, it is initialized before the listener starts, observed by the
+certificate collector, and renewed by the existing controlled renewal and
+rotation workflow; when disabled, it is neither created nor included in the
+managed inventory or forced-restart schedule.
 
 Each collector owns its data dependencies and unavailable-data behavior. A
 future collector needing API access must wait or retry in its background work
@@ -506,12 +511,14 @@ The observability-specific coverage should focus on these boundaries:
   shutdown; distinguish cancellation of scheduling from in-flight filesystem
   I/O.
 - Validate defaults, configuration drop-ins, port validation, loopback-only
-  binding on IPv4/dual-stack and IPv6-only hosts, disabled operation, mTLS
-  enforcement (rejecting plain HTTP, missing client certificates, and untrusted
-  client certificates; accepting `openshift-observability-client` and
-  `admin-kubeconfig-client`), startup failure on an occupied port or missing TLS
-  credentials, and operation without API readiness or an installed OTel
-  Collector.
+  binding on IPv4/dual-stack and IPv6-only hosts, disabled operation (confirming
+  `microshift-metrics-serving` is not created on upgrade and is excluded from
+  the managed inventory and forced-restart schedule whenever `metrics.status` is
+  `Disabled`), mTLS enforcement (rejecting plain HTTP, missing client
+  certificates, and untrusted client certificates; accepting
+  `openshift-observability-client` and `admin-kubeconfig-client`), startup
+  failure on an occupied port or missing TLS credentials, and operation without
+  API readiness or an installed OTel Collector.
 - On a real MicroShift host, compare inventory identities and dates to CLI
   output; prepare renewal while running and verify active series do not change;
   restart and verify activated/rejected pending state and continued mTLS
@@ -573,10 +580,15 @@ requires a separately documented deprecation and consumer migration plan.
 
 The endpoint is disabled by default and requires no new persistent observation
 state. Existing certificate files and renewal records keep their formats and
-owners; metrics do not write them. Upgrading initializes the managed
-`microshift-metrics-serving` certificate alongside existing serving certificates
-during startup certificate initialization. Existing administrators retain their
-current renewal and restart policy unless they explicitly enable metrics.
+owners; metrics do not write them. Upgrading with the default
+`metrics.status: Disabled` does not create `microshift-metrics-serving` or alter
+the managed certificate inventory or forced-restart schedule. The
+`microshift-metrics-serving` certificate is initialized on startup and included
+in managed rotation only when an administrator explicitly sets
+`metrics.status: Enabled`; setting `metrics.status: Disabled` on a later restart
+excludes it from the active chains and restart schedule again. Existing
+administrators therefore retain their exact renewal and restart behavior unless
+they explicitly enable metrics.
 
 Preserve user configuration during package upgrades. Downgrading to a version
 without this feature removes the endpoint; remove its configuration section and
