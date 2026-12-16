@@ -30,7 +30,7 @@ superseded-by:
 HostedCluster creation serializes infrastructure, DNS, control-plane startup, workers, and guest operators. This proposal overlaps safe startup work,
 preserves upgrade ordering, and keeps NodePool `RolloutHash` stable as endpoint status becomes complete.
 Prototype [PR #10551](https://github.com/openshift/hypershift/pull/10551) shows 19% to 34% faster completion in five platform jobs.
-The 12 PRs comprise six bootstrap changes, five parallel CPO startup changes, and one isolated worker HAProxy change. No API changes are proposed.
+Twelve PRs follow three phases. No API changes are proposed.
 
 ## Motivation
 
@@ -78,6 +78,12 @@ gantt
 ## Proposal
 
 HO, CPO, HCCO, `ignition-server`, `availability-prober`, and `token-minter` start independent work earlier. Initial install may bypass selected kube-apiserver (KAS) dependencies. Components with `UpgradeOnlyDependencies` keep those dependencies during upgrades.
+
+### Delivery phases
+
+1. **Phase 1: Bootstrap responsiveness.** Six PRs, with no worker rollout inputs.
+2. **Phase 2: Parallel control-plane startup.** Five PRs, no worker rollout inputs, with a maximum dependency stack of three PRs.
+3. **Phase 3: Worker HAProxy tuning.** One isolated PR, gated on `e2e-aws-upgrade-hypershift-operator`.
 
 ### Workflow Description
 
@@ -147,7 +153,7 @@ flowchart TB
 
 Wave 2 gives each component an HCP copy and ApplyProvider, while sharing synchronized Secret and ConfigMap caches. If `IgnitionPayloadSystem` is enabled, HO owns ignition components and CPO omits its legacy ignition server.
 
-#### Bootstrap responsiveness (six PRs, zero worker rollouts)
+#### Phase 1: Bootstrap responsiveness
 
 - ExternalDNS `--events` with `--min-event-sync-interval=5s`.
 - Authoritative DNS in `support/netutil`, cross-zone CNAME fallback, and a two-second retry for missing ignition dependencies.
@@ -156,9 +162,7 @@ Wave 2 gives each component an HCP copy and ApplyProvider, while sharing synchro
 - Two-second HO not-ready retries and early AWS OIDC S3 upload after `sa-signing-key` appears.
 - Start NodePool VMs from `HostedCluster.status.controlPlaneEndpoint` before kubeconfig exists, preserve the same endpoint in `RolloutHash`.
 
-#### Parallel control-plane startup (five PRs, zero worker rollouts)
-
-The dependency stack is at most three PRs deep.
+#### Phase 2: Parallel control-plane startup
 
 - `ignition-server` retries missing dependencies after two seconds, validates machine-config-server (MCS) API URLs such as `https://:0`, checks cloud-config content before image extraction, and extracts multiple OCI files in one pass. Different image references can download concurrently.
 - `availability-prober` queries only required GroupVersions. `token-minter` signs an offline RS256 JWT and switches to TokenRequest after KAS starts.
@@ -200,7 +204,7 @@ sequenceDiagram
 
 The prototype uses a one-hour default JWT lifetime. Two-second retries apply while the signing key is missing. After writing an offline token, `token-minter` retries KAS every ten seconds. Confirm the intended online retry interval.
 
-#### Worker HAProxy tuning (one isolated PR)
+#### Phase 3: Worker HAProxy tuning
 
 The isolated worker `apiserver-haproxy` PR changes DNS negative-cache hold from 5m to 5s, health checks from 10s to 2s, `fall` from 3 to 15, and `rise` from 3 to 1. It changes the full worker Ignition hash. Treat it as rollout-impacting and require `e2e-aws-upgrade-hypershift-operator`.
 
@@ -208,36 +212,36 @@ The prototype excludes HAProxy from `RolloutHash()`, although full `Hash()` chan
 
 #### PR stack and rollout boundary
 
-The plan has 12 PRs. The first two delivery groups add no worker rollout inputs. The longest control-plane dependency chain is three PRs. The worker HAProxy change is isolated and upgrade-gated.
+The graph shows the dependency stack and the isolated worker change.
 
 ```mermaid
 flowchart LR
-    subgraph B["Bootstrap responsiveness: 6 PRs, zero worker rollouts"]
-        b1["ExternalDNS events"]
-        b2["Authoritative DNS"]
-        b3["Parallel HCCO"]
-        b4["OVN pre-pull"]
-        b5["HO retries and AWS OIDC"]
-        b6["Early NodePool start"]
+    subgraph P1["Phase 1: Bootstrap responsiveness, 6 PRs, zero worker rollouts"]
+        p11["ExternalDNS events"]
+        p12["Authoritative DNS"]
+        p13["Parallel HCCO"]
+        p14["OVN pre-pull"]
+        p15["HO retries and AWS OIDC"]
+        p16["Early NodePool start"]
     end
 
-    subgraph C["Parallel CPO startup: 5 PRs, zero worker rollouts"]
-        c1["Ignition and OCI"]
-        c2["Prober and token-minter"]
-        c3["Component framework"]
-        c4["CPO pre-infra and waves"]
-        c5["CPOv2 and CVO"]
-        c1 --> c4
-        c3 --> c4
-        c2 --> c5
-        c3 --> c5
-        c4 --> c5
+    subgraph P2["Phase 2: Parallel CPO startup, 5 PRs, zero worker rollouts"]
+        p21["Ignition and OCI"]
+        p22["Prober and token-minter"]
+        p23["Component framework"]
+        p24["CPO pre-infra and waves"]
+        p25["CPOv2 and CVO"]
+        p21 --> p24
+        p23 --> p24
+        p22 --> p25
+        p23 --> p25
+        p24 --> p25
     end
 
-    subgraph W["Worker HAProxy: 1 isolated rollout gate"]
-        w1["Worker Ignition hash"]
+    subgraph P3["Phase 3: Worker HAProxy, 1 isolated rollout gate"]
+        p31["Worker Ignition hash"]
         gate["AWS operator-upgrade E2E"]
-        w1 --> gate
+        p31 --> gate
     end
 ```
 
