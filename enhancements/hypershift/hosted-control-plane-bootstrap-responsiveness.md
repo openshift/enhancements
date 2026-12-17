@@ -12,7 +12,7 @@ approvers:
 api-approvers:
   - None
 creation-date: 2026-12-16
-last-updated: 2026-12-16
+last-updated: 2026-12-17
 tracking-link:
   - https://issues.redhat.com/browse/CNTRLPLANE-5242
 status: provisional
@@ -138,6 +138,43 @@ After the kas-bootstrap timeout fix, CMO #3198, and Loki #90594 are in the test 
 The current artifact does not have a dedicated KAS Ready or admin-kubeconfig publication field. Add those fields through the separately owned CI timing tooling if the job needs
 them to attribute a delay. Report sample count, p50, p90, and 95% confidence intervals per job and milestone. Use enough cluster samples to make p90 meaningful. Do not aggregate
 jobs with different end conditions. Add results and a p90 regression threshold before claiming a speedup in the Summary.
+
+#### Prototype benchmark data and remaining bottlenecks
+
+Three sequential post-CMO (#3198) and post-Loki (#90594) rounds were collected on prototype PR openshift/hypershift#10551 (`d97c4ff4a0`, 17/21 job runs passed). Because the
+prototype combines Phase 1 retries with deferred concurrency and offline-token changes, these numbers do not claim a Phase 1-only speedup; they establish matched per-platform
+milestone baselines (95% bootstrap confidence intervals, 4,000 resamples) and isolate the remaining bottlenecks.
+
+**V2 jobs (`install-timing-<cluster>.json`, end condition: `ClusterVersionAvailable=True`):**
+
+| Job / topology | Rounds passed | Samples (`n`) | `ignitionEndpoint` p50 / p90 (95% CI) | `available` p50 / p90 (95% CI) | `nodesReady` p50 / p90 (95% CI) | `monitoringAvailable` p50 / p90 (95% CI) | `clusterVersionAvailable` p50 / p90 (95% CI) |
+|---|---|---|---|---|---|---|---|
+| `e2e-v2-aws` (standard) | 3/3 | 27 | 16s [14–21s] / 26s [22–33s] | 349s [291–457s] / 631s [508–637s] | 403s [395–410s] / 421s [410–453s] | 548s [535–581s] / 618s [594–627s] | 584s [563–631s] / 644s [637–665s] |
+| `e2e-v2-aws` (Karpenter) | 3/3 | 6 | 16s [13–21s] / 21s [16–22s] | 496s [283–620s] / 620s [454–620s] | 651s [594–676s] / 676s [645–678s] | 714s [692–748s] / 748s [714–749s] | 734s [715–764s] / 764s [734–771s] |
+| `e2e-v2-azure-self-managed` | 1/3 | 14 (10 mon.) | 25s [23–26s] / 28s [26–31s] | 218s [160–236s] / 243s [230–245s] | 379s [369–398s] / 472s [386–597s] | 530s [502–630s] / 653s [541–756s] | 556s [527–658s] / 732s [623–773s] |
+| `e2e-v2-gke` | 3/3 | 6 | 54s [52–58s] / 58s [54–59s] | 378s [338–510s] / 510s [378–538s] | 440s [392–605s] / 605s [440–682s] | 702s [532–824s] / 824s [701–837s] | 726s [554–844s] / 844s [717–851s] |
+
+**V1 jobs (`ValidateHostedCluster`, distinct end condition — reported separately):**
+
+| Job | Rounds passed | Samples (`n`) | `ValidateHostedCluster` p50 (95% CI) | `ValidateHostedCluster` p90 (95% CI) |
+|---|---|---|---|---|
+| `e2e-aks` | 3/3 | 24 | 532s [302–558s] | 658s [564–795s] |
+| `e2e-aws` | 2/3 | 42 | 990s [852–1096s] | 1539s [1192–1847s] |
+| `e2e-aws-upgrade-hypershift-operator` | 3/3 | 3 | 859s [673–867s] | 865s [673–867s] |
+| `e2e-kubevirt-aws-ovn-reduced` | 2/3 | 4 | 959s [883–1148s] | 1108s [902–1148s] |
+
+Milestone and worker-journal analysis on those runs isolated three remaining bottlenecks:
+
+1. **AWS PrivateLink `.hypershift.local` DNS negative-cache stall (57s–657s on 21/21 initial AWS workers).** Early worker provisioning booted EC2 instances before
+    `AWSEndpointService` populated VPC endpoint `DnsEntries` and Route53 private records, poisoning the AWS VPC resolver `NXDOMAIN` cache for
+    `ignition-server.apps.<cluster>.hypershift.local`. Candidate PR openshift/hypershift#10651 prevents `AWSEndpointAvailable=True` when `DnsEntries` are empty, reduces the
+    pending-endpoint requeue from 30s to 5s, and gates `.hypershift.local` NodePool ignition readiness on `AWSEndpointAvailable=True`.
+2. **CAPI manager bootstrap PKI race (~120–150s on AWS and Azure).** Starting `capi-manager` before bootstrap PKI secrets existed caused a leader-election restart stall. Both
+    #10551 (`5134e4593b`) and #10651 gate `capi-manager` on PKI readiness.
+3. **RHCOS 10 layered first-boot `rpm-ostree rebase` and reboot (~142s, outside HyperShift).** Inspection of `machine-config-daemon-firstboot` worker journals confirmed HyperShift
+    does not emit cgroup `kargs` or trigger an unnecessary reboot. Instead, the base RHCOS 10 AMI lacks `cri-o`, `openshift-kubelet`, `openshift-clients`, and `openvswitch3.5`,
+    forcing a 521.2 MB `rpm-ostree rebase` to the payload `rhel-coreos-extensions` image plus `kargs` and a reboot. Removing this ~2.4-minute worker floor requires a payload-matched
+    RHCOS bootimage AMI rather than HyperShift controller changes.
 
 #### Deferred security design
 
