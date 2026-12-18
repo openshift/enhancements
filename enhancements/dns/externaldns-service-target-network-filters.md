@@ -53,8 +53,9 @@ Route target filtering, secondary-network address discovery, and a general-purpo
 
 On OpenShift, the administrator uses an operator and operand that provide the preview on a cluster with
 `ExternalDNSTargetNetFilter` enabled in `TechPreviewNoUpgrade`. On standalone Kubernetes, a developer opts in
-with one documented `kubectl apply -k` command. The development overlay installs the preview schema and enables the
-corresponding admission and reconciliation behavior. On OpenShift the cluster feature gate controls access.
+with one documented `kubectl apply -k` command. The development overlay installs the preview schema, enables the
+corresponding admission and reconciliation behavior, and selects the qualified operand by default. A developer can
+also exercise a local operand build against a disposable DNS provider. On OpenShift the cluster feature gate controls access.
 
 The following fragment would publish targets within `192.0.2.0/24` except for addresses in its upper half.
 
@@ -149,7 +150,7 @@ A Route normally targets its router hostname and can also carry an explicit IP t
 
 ## Open Questions
 
-- How will the OLM bundle deliver the gate-specific schema, and how will the operator verify that the selected operand has the A/AAAA-only filtering behavior?
+- How will OLM install and update the gate-specific CRD schema on Default and TechPreviewNoUpgrade clusters?
 - Which operator catalog build will first consume the verified image from NE-2830?
 
 ## Test Plan
@@ -165,6 +166,11 @@ TXT owner ID in the same managed zone, within the first instance's scope. Verify
 the filters. Exclude the last desired address for the first name and record type, then poll provider state or
 authoritative DNS until the owned record disappears. Verify the other owner's record still has its original targets.
 Exercise both A and AAAA records and record the operand image digest with the result.
+
+Install the candidate bundle and run the preview tests for each platform to be qualified. Record the bundle digest,
+the operand digest selected by the bundle, the platform tested, and the passing CI run. Exercise a digest-preserving
+mirror and a different image selected through `RELATED_IMAGE_EXTERNAL_DNS`. Verify that the mirror can publish
+filtered records and that the unqualified replacement makes no provider writes for the filtered instance.
 
 Start with an operand enforcing the requested filters. Interrupt feature-gate reads and verify that it can still
 publish an allowed Service address. Then tighten the filters with no compatible replacement available. Exercise
@@ -198,11 +204,16 @@ and how to diagnose a downgrade to a version unable to honor the filters.
 
 ## Version Skew Strategy
 
-Enable the preview in the OpenShift catalog and in the standalone overlay only after an integration test of the
-selected operator and operand builds demonstrates that filtering applies to A and AAAA records and preserves
-non-address records. Record the tested operand image digest. The operator must withhold the arguments from an
-incompatible operand, including when an administrator overrides the image. The mechanism for establishing
-that compatibility is open for review.
+For OpenShift 5.2, qualify the operator and operand together in the release bundle. Before enabling the preview
+in the catalog and the standalone overlay, preview CI must demonstrate that the selected operand filters A and
+AAAA records and preserves non-address records. The bundle's release metadata identifies the tested operand
+by digest and platform. For a multi-architecture image, record how the image index maps to the tested platform manifest.
+
+Before passing filter arguments or allowing an operand to write for a filtered instance, the operator must verify
+the effective image against that release-owned identity. Changing `RELATED_IMAGE_EXTERNAL_DNS` must not change
+the expected identity used for this check. The same qualified content can be pulled from a mirror.
+A different production operand, including a hotfix, requires a newly tested bundle, which can reuse the operator
+binary. Until qualification succeeds, apply the per-instance handover or pause behavior in Risks and Mitigations.
 
 ## Operational Aspects of API Extensions
 
