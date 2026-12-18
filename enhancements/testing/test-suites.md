@@ -95,7 +95,7 @@ candidate --(3 weeks, >=95%)--> active --(2 releases, >=98%)--> stable --(design
 | `candidate` | New and recently-added tests, plus today's informing tests | Dedicated periodic jobs only | No | Agent: at least 3 weeks in `candidate` (one full sprint), `>= 95%` pass rate |
 | `active` | Tests graduated from `candidate`; existing flaky tests | Periodic jobs only | Yes | Agent: `>= 98%` pass rate, and at least 2 OCP releases since the test first appeared (added at any point in 5.0, eligible in 5.2) |
 | `stable` | Tests with proven stability | Payloads and periodics | Yes | Human or agent designates the test as critical product functionality |
-| `minimal` | Core cluster functionality; logically part of `stable` | Presubmits, payloads, periodics, and every `stable` run | Yes | — |
+| `minimal` | Core cluster functionality; logically part of `stable` | Presubmits, payloads, periodics, and every `stable-01` run | Yes | — |
 
 Each suite is split into parallel and serial forms, and `candidate`,
 `active`, and `stable` carry their shard in the suite name, for example
@@ -104,11 +104,14 @@ Each suite is split into parallel and serial forms, and `candidate`,
 a single `01` shard; the agent adds shards only when a suite's runtime
 demands it (see [Shards](#shards)).
 
-`minimal` is part of `stable`: it is effectively the one stable "shard"
-that also runs on presubmits. A test promoted to `minimal` *moves* out of
-its stable shard instead of being listed in both, and any job that runs
-`stable` also runs `minimal`, so core tests are never run twice and never
-dropped from a stable run.
+`minimal` exists in both modes (`openshift/conformance/parallel/minimal`
+and `openshift/conformance/serial/minimal`) and is never sharded. It is
+part of `stable`: each mode's `minimal` declares that mode's `stable-01` as
+its parent, so a `stable-01` run includes all of `minimal`, and `minimal`
+runs once per stable run rather than once per shard. A test promoted to
+`minimal` *moves* out of its stable shard instead of being listed in both,
+so core tests are never run twice and never dropped from a stable run.
+Presubmits run `minimal` directly.
 
 **Gating is per job, not per test.** A `candidate` failure cannot block a
 payload or presubmit because `candidate` is not run there — the guarantee
@@ -143,7 +146,8 @@ inconsistencies (for example an `active` test still carrying
 ### Workflow Description
 
 **test author** writes a test in their component repository.
-**lifecycle agent** is a scheduled prow job that promotes tests and
+**lifecycle agent** is a scheduled automation — expected to run as a
+chai scheduled task — that promotes tests and
 rebalances shards by opening PRs.
 **approver** is a QSE engineer, or after a response window, an architect
 or staff engineer, who approves agent PRs.
@@ -265,6 +269,11 @@ Component Readiness monitors it like any other job. Jobs that run too
 rarely for normal regression analysis (roughly less than daily) are
 marked as spot-check in the Sippy variant registry by developers.
 
+Existing dedicated suites that select tests by their own `[Suite:...]` name
+strings (for example `openshift/etcd/scaling`) are unchanged. Their name
+strings are not deprecated, and their owning teams may move them to
+`ote.Suites` at any time. New dedicated suites use `ote.Suites`.
+
 ### API Extensions
 
 None. This enhancement adds no CRDs, webhooks, or API changes.
@@ -292,10 +301,13 @@ No dependency on features excluded from OKE.
 #### Declaring suites
 
 A small, backward-compatible OTE addition: an `ote.Suites(names...)`
-decorator that emits one reserved-prefix Ginkgo label per suite
-(`suite:<name>`). Ginkgo labels are not part of the test name, so changing
-a test's suites never changes its name or breaks its history, unlike
-today's `[Suite:...]` name strings.
+decorator that emits one reserved-prefix Ginkgo label per suite. Ginkgo
+labels are not part of the test name, so changing a test's suites never
+changes its name or breaks its history, unlike today's `[Suite:...]` name
+strings. OTE also provides `ote.SuiteQualifier(name)`, which builds the
+suite's selection expression from the plain suite name; the label
+encoding (required because Ginkgo labels cannot contain `/`) is entirely
+encapsulated in OTE and never written by hand.
 
 Origin defines the lifecycle suites in its static suite table. Because
 membership is declared on the test, each suite's qualifier is a trivial
@@ -303,13 +315,41 @@ lookup that can be generated rather than hand-written:
 
 ```go
 ginkgo.TestSuite{
-    Name:       "openshift/conformance/parallel/stable-05",
-    Qualifiers: []string{`test.labels.has("suite:openshift/conformance/parallel/stable-05")`},
+    Name: "openshift/conformance/parallel/stable-05",
+    Qualifiers: []string{
+        withStandardEarlyOrLateTests(ote.SuiteQualifier("openshift/conformance/parallel/stable-05")),
+    },
 }
 ```
 
 Static suite qualifiers apply across all extension binaries, so tests
-from any repository can join any registered suite.
+from any repository can join any registered suite. The
+`withStandardEarlyOrLateTests` wrapper adds the standard `[Early]`/`[Late]`
+tests to every lifecycle suite (see
+[`[Early]` and `[Late]` tests](#early-and-late-tests)).
+
+Each mode's `minimal` is registered the same way, with that mode's
+`stable-01` as its parent so that `stable-01` includes it:
+
+```go
+ginkgo.TestSuite{
+    Name:    "openshift/conformance/parallel/minimal",
+    Parents: []string{"openshift/conformance/parallel/stable-01"},
+    Qualifiers: []string{
+        withStandardEarlyOrLateTests(ote.SuiteQualifier("openshift/conformance/parallel/minimal")),
+    },
+}
+```
+
+**Result attribution.** Because a test's suite never appears in its name,
+the suite a run executed is reported as a JUnit property on the testsuite
+element rather than by changing the suite name —
+`openshift-tests:selected-suite`, carrying the full suite name (e.g.
+`openshift/conformance/parallel/active-02`, which already encodes the
+stage and shard). Downstream consumers (Sippy, Component Readiness)
+attribute results from this property, so a test's result history is
+unaffected by promotion or shard rebalancing, which would change the
+suite but never the test's name.
 
 #### Validation
 
@@ -320,7 +360,9 @@ CodeRabbit checks it in PR review:
 - **Membership consistency:** a test should be in exactly one lifecycle
   suite/shard, not in both a lifecycle and a dedicated suite, and its
   suite's mode should match its name (`[Serial]` in a serial suite,
-  parallel otherwise).
+  parallel otherwise). Standard `[Early]`/`[Late]` tests are the exception
+  and carry no lifecycle suite (see
+  [`[Early]` and `[Late]` tests](#early-and-late-tests)).
 
 #### Shards
 
@@ -330,7 +372,8 @@ CodeRabbit checks it in PR review:
   sharded suite (`candidate`, `active`, `stable` — `minimal` is never
   sharded) starts with a single `01` shard; the agent adds shards only
   when a suite's runtime demands it, so suites that stay short (likely
-  `active`) may never be sharded further.
+  `active`) may never be sharded further. `minimal` runs as part of
+  `stable-01`, so its runtime counts toward `stable-01` when balancing.
 - **`candidate`**: the agent assigns the shard explicitly, the same way it
   does for `active` and `stable` — by writing `ote.Suites(candidate-NN)`
   into the test's source and rebalancing by rewriting it. A test becomes a
@@ -341,14 +384,47 @@ CodeRabbit checks it in PR review:
   the *current conformance selection*, not "any unclaimed test": a test
   that does not run as conformance today (for example a disabled,
   niche-job-only, or dedicated-suite test) is **not** swept into
-  `candidate`, matching current behavior. A new conformance test starts
-  running in `candidate` once the agent adds its suite.
+  `candidate`, matching current behavior. Standard `[Early]`/`[Late]` tests
+  are never assigned a shard (see
+  [`[Early]` and `[Late]` tests](#early-and-late-tests)). A new conformance
+  test starts running in `candidate` once the agent adds its suite.
 - **Registry**: a shard exists only when both its static suite in origin
   and its CI job in `openshift/release` have merged. The agent never
   assigns a test to an unregistered shard; it registers new shards first.
-  A configurable per-suite maximum bounds the number of shards. When
+  The one exception is migration seeding during the transition (see
+  [Migration](#migration)). A configurable per-suite maximum bounds the
+  number of shards. When
   that maximum is reached and shards still exceed the runtime target,
   the agent flags the suite for human attention.
+
+#### `[Early]` and `[Late]` tests
+
+`[Early]` and `[Late]` tests check cluster invariants before and after the
+rest of a run. Today, `openshift-tests` runs them in every invocation of a
+suite that includes them, including every shard of a sharded job, and a
+*standard* `[Early]`/`[Late]` test — one tagged
+`[Suite:openshift/conformance/parallel]` — is included in both conformance
+suites and in 16 dedicated suites through `withStandardEarlyOrLateTests`.
+The new suites keep that behavior:
+
+- **Standard `[Early]`/`[Late]` tests run in every lifecycle job.** Every
+  lifecycle suite's qualifier — each shard in both modes, and `minimal` —
+  includes them: `withStandardEarlyOrLateTests(ote.SuiteQualifier(name))`.
+  They therefore carry no lifecycle suite of their own, are excepted from
+  the one-lifecycle-suite rule, and are never assigned a shard, seeded, or
+  promoted. As with any test, gating follows the job: they gate payloads in
+  `stable` and `minimal` jobs, and fail only their own periodic in
+  `candidate` and `active` jobs.
+- **The dedicated suites that include them today are unchanged.**
+- **Other `[Early]`/`[Late]` tests are ordinary tests.** A `[Serial]` one
+  runs only in serial conformance today, and is placed in a serial
+  lifecycle suite like any other test. One already tagged for another suite
+  (for example `[Suite:upgrade]`) is not conformance and is out of scope.
+
+During the transition this relies on the legacy
+`[Suite:openshift/conformance/parallel]` name tag, which stays until the old
+suites are removed (see
+[Removing a deprecated feature](#removing-a-deprecated-feature)).
 
 #### Promotion criteria
 
@@ -359,18 +435,34 @@ CodeRabbit checks it in PR review:
 - **`candidate` → `active`**: at least 3 weeks in `candidate` and a
   `>= 95%` pass rate.
 - **`active` → `stable`**: a `>= 98%` pass rate, at least 2 OCP releases
-  since first appearance (from Sippy's first-seen release, not stored
-  metadata), and no per-variant regressions. Promotion uses Component
+  since first appearance (from CI result history, not stored metadata), and
+  no per-variant regressions. "2 OCP releases" means two main-line releases
+  have gone GA after the test first appeared; releases without a GA date,
+  such as a parallel stream, do not count. A test added at any point during
+  5.0 development therefore sees the 5.0 and 5.1 GAs and becomes eligible
+  during 5.2. Promotion uses Component
   Readiness's per-variant analysis so a test that passes on one platform
-  but fails on another is not promoted. The exact use of per-variant data
-  is an implementation detail of the agent.
+  but fails on another is not promoted. "No per-variant regressions" means
+  no *open* regression for the test in the current release's main
+  Component Readiness view (for example `5.1-main`), where the current
+  release is the oldest main-line release that has not yet gone GA; a
+  regression that has since
+  closed does not block. Using the main view means the same jobs count:
+  `blocking`, `informing`, and `standard` job tiers, plus spot-check jobs
+  over their longer window. Jobs in other tiers, such as `hidden` and the
+  `candidate` job tier (unrelated to the `candidate` suite), do not count.
+  Seeding applies the same definition.
+- **Renamed tests**: a renamed test keeps its history when ci-test-mapping
+  links its old and new names under the same test ID. Otherwise it is
+  treated as a new test. This applies to promotion and to seeding.
 - **`stable` → `minimal`**: a human or the agent designates the test as
   critical product functionality. A repeatable rule for this is an open
   question.
 
 #### The lifecycle agent
 
-A scheduled prow job that works from source. Every static OTE extension
+A scheduled automation — expected to run as a chai scheduled task —
+that works from source. Every static OTE extension
 registers itself in origin, so origin holds the authoritative list of
 test-producing repositories. The agent starts from that list and walks
 each repository's test source to determine, per test, its current suites
@@ -399,7 +491,13 @@ openshift/kubernetes, are the only large test set whose source we do not
 edit. Every other extension binary is OpenShift-authored and declares
 suites inline. For upstream tests, `k8s-tests-ext` assigns suites
 centrally from a rules table instead of inline. Tests carrying the
-upstream `[Conformance]` label go to `minimal`; others are placed by
+upstream `[Conformance]` label reach `minimal` without the rules table:
+`k8s-tests-ext` already registers `kubernetes/conformance/parallel/minimal`
+and `kubernetes/conformance/serial/minimal`, which select those tests and
+declare `openshift/conformance/{parallel,serial}/minimal` as their parents,
+so once origin registers the `minimal` suites they include those tests.
+This graft into `minimal` is reserved for upstream tests; downstream tests
+join `minimal` only through `ote.Suites`. Other upstream tests are placed by
 history (see [Migration](#migration)) and then follow the normal
 lifecycle.
 
@@ -410,7 +508,7 @@ lifecycle.
 | `candidate` | | | Dedicated candidate jobs |
 | `active` | | | Yes |
 | `stable` | | Yes | Yes |
-| `minimal` | Yes | Yes (with `stable`) | Yes (with `stable`) |
+| `minimal` | Yes | Yes (through `stable-01`) | Yes (through `stable-01`) |
 
 Existing jobs keep their names. Because payload jobs run only tests that
 have graduated on sustained pass-rate evidence, there is an opportunity
@@ -430,13 +528,19 @@ Existing tests are seeded from history instead of restarting everyone in
 - Tests marked `Informing()` today go to `candidate`.
 - Recently-added tests go to `candidate` as well: they have not yet
   proven themselves, so they follow the normal path rather than starting
-  in `active`.
+  in `active`. A test is recently added if it first appeared during the
+  current release's development, that is, after the most recent GA.
 - Tests that meet the `stable` bar historically — a `>= 98%` pass rate,
   at least 2 OCP releases since first appearance, and no per-variant
-  regressions — including today's gating conformance tests, go to
-  `stable`.
-- Upstream `[Conformance]` tests go to `minimal`. Downstream tests are
-  designated core afterward, case by case.
+  regressions — go to `stable`. Today's gating conformance tests are
+  expected to be most of them, but gating today does not qualify a test on
+  its own.
+- Upstream `[Conformance]` tests are already in `minimal` through
+  `k8s-tests-ext` (see [Upstream Kubernetes tests](#upstream-kubernetes-tests))
+  and need no seeding. Downstream tests are designated core afterward, case
+  by case.
+- Standard `[Early]`/`[Late]` tests are not seeded; every lifecycle suite
+  includes them (see [`[Early]` and `[Late]` tests](#early-and-late-tests)).
 - Everything else goes to `active`.
 
 Seeding must complete before the agent begins assigning candidate shards.
@@ -445,7 +549,17 @@ selection, so only conformance tests are affected — but a mature test not
 yet seeded would be assigned `candidate` and start over, so history-based
 seeding must run first.
 
-`[Suite:...]` name strings are deprecated along with the old suites. The
+While the old suites still run, they select every conformance test by its
+`[Suite:...]` name tag, so seeding cannot remove a test from any run. During
+this period, seeding may reference shards whose static suite is registered
+in origin before their `openshift/release` jobs exist. The registry rule (see
+[Shards](#shards)) applies without exception to rebalancing, to new shards,
+and to everything after the old suites are removed.
+
+The conformance name strings (`[Suite:openshift/conformance/...]`) are
+deprecated along with the old conformance suites. Dedicated suites that
+select their tests by their own `[Suite:...]` name strings keep doing so;
+see [Dedicated suites](#dedicated-suites). The
 per-test `Informing()` / `Blocking()` lifecycle is kept: other systems
 still consume it, and the agent still removes `Informing()` when
 promoting a test out of `candidate` (see
@@ -502,11 +616,16 @@ migration seeding so existing stable tests keep gating from day one.
 2. A repeatable rule for designating `minimal` (core) tests.
 3. Pass-rate sample minimums and measurement windows, to be confirmed
    with TRT.
-4. Who approves the straight-to-`stable` override.
+4. Who approves the straight-to-`stable` override, and where approved
+   overrides are recorded so the agent can distinguish them from
+   unapproved ones when reporting.
 5. Which variants the `candidate` jobs cover, and how often they run.
 6. Whether payload jobs running `stable` + `minimal` can drop
    aggregation.
 7. Naming for new `candidate` and `active` periodic jobs.
+8. Whether a new standard `[Early]`/`[Late]` test needs a way to mature
+   before it gates payloads. Because every lifecycle suite includes these
+   tests, a new one gates payloads from its first run, as it does today.
 
 ## Test Plan
 
@@ -538,7 +657,12 @@ migration seeding so existing stable tests keep gating from day one.
 
 ### Removing a deprecated feature
 
-- Announce deprecation of `[Suite:...]` name strings and the old suites.
+- Announce deprecation of the conformance name strings
+  (`[Suite:openshift/conformance/...]`) and the old conformance suites.
+- Before removing them, change `withStandardEarlyOrLateTests` to identify
+  standard `[Early]`/`[Late]` tests without the
+  `[Suite:openshift/conformance/parallel]` name tag, so the lifecycle suites
+  and the dedicated suites that use it keep including those tests.
 - Remove them one full release after GA.
 
 ## Upgrade / Downgrade Strategy
@@ -564,6 +688,6 @@ Not applicable; does not affect production clusters.
 | `ote.Suites` decorator | TBD (QSE + Test Platform) | Tech Preview |
 | Origin static suite registrations | TBD (QSE + Test Platform) | Tech Preview |
 | `candidate` periodic jobs and non-gating validation jobs | TBD (QSE + Test Platform) | Tech Preview |
-| Sippy pass-rate, first-seen, runtime, and per-variant queries | TBD (TRT) | Before the agent leaves dry-run |
+| Pass-rate, per-variant, first-appearance, runtime, and release-date queries (Sippy and BigQuery) | TBD (TRT) | Before the agent leaves dry-run |
 | Registered OTE repository list in origin, and walking it to map tests to source | TBD (QSE + Test Platform) | Full agent coverage |
-| Lifecycle agent prow job | TBD (QSE) | GA |
+| Lifecycle agent scheduled task | TBD (QSE) | GA |
