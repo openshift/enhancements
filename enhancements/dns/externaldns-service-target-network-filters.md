@@ -36,6 +36,8 @@ Filtering operates on the addresses the Service source already discovers. The se
 
 - As a cluster administrator, I want a Service hostname to resolve to addresses in the CIDRs reachable by my clients.
 - As an operator developer, I want to exercise the same resource on a standalone Kubernetes cluster such as Kind.
+- As an SRE investigating a missing DNS answer, I want to tell whether the source discovered the address,
+  the requested filter excluded it, or a provider change is outstanding, so I can recover the record safely.
 
 ### Goals
 
@@ -90,15 +92,54 @@ and associates the choice with the source that can use it. On create or update, 
 admission rejects each non-empty Service filter and reports its full field path. If both lists contain entries,
 the response identifies both fields. Empty or omitted lists do not trigger this rule.
 
+#### Schema delivery and stored resources
+
+On a fresh Default installation the two fields must be absent from the served schemas and OpenAPI. On a preview
+installation both versions must expose them. Today the OLM bundle contains one ExternalDNS CRD with both versions.
+A feature-gate marker can generate schema variants. CVO selects manifests in the release payload. The current
+OLM bundle has no equivalent selector when the cluster gate changes. An administrator selecting a catalog
+channel is a separate action. [CVO manifest selection](https://github.com/openshift/cluster-version-operator/pull/1273)
+and [ExternalDNS bundle](https://github.com/openshift/external-dns-operator/tree/75086d5481d5e25d14455a3f6cc99d91496be1a5/bundle/manifests)
+
+API and OLM reviewers must agree on a single owner for the installed CRD and a delivery mechanism before this
+proposal becomes implementable. NE-3033 owns a disposable two-version CRD and bundle prototype. Capture the
+installed CRD and OpenAPI on fresh installs in both modes, after a Default cluster enables the gate without
+changing its Subscription, and after upgrading the catalog bundle with populated filters. A schema visible on
+Default with gate-aware admission would change the proposed API contract and requires a separate decision.
+[Schema delivery proof](https://redhat.atlassian.net/browse/NE-3033)
+
+OpenShift's supported feature-set transition is one-way. Bundle rollback, reinstall, and restore can still
+put an existing filtered CR beside an incompatible schema or a disabled gate. A narrower schema can prune a
+stored restriction on a later read/write round trip. The proposed recovery contract requires a compatible
+schema before restoring CRs and blocks a schema change that would lose populated fields. Test unrelated edits
+and round trips through both served versions. Never infer an administrator's intent to clear a filter from a
+field that disappeared during conversion or restore.
+[OpenShift feature sets](https://docs.redhat.com/en/documentation/openshift_container_platform/4.21/html/nodes/working-with-clusters)
+and [Kubernetes field pruning](https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#field-pruning)
+
+If the gate is confirmed disabled while populated fields are still present, the proposed policy preserves the
+values, rejects a new or changed non-empty restriction, and allows unrelated updates and an intentional clear
+of both lists. Stop further writes for the affected CR and account for outstanding requests before reporting a
+pause. Resume after the gate and a qualified writer are available, or reconcile an explicit clear through the
+normal handover. Unfiltered CRs continue operating. A temporary failure to read the gate follows the distinct
+verified-writer rule in Risks and Mitigations.
+
 ### Topology Considerations
 
 #### Hypershift / Hosted Control Planes
 
-The inputs are the Service targets visible to the operator-managed operand. Verify the source of the guest cluster's feature state before advertising the preview for hosted control planes.
+The External DNS Operator has deployed operands on hosted control planes since its 1.3.0 HCP fix.
+The administrator configures the hosted cluster's feature set on its `HostedCluster`. The EDO instance
+must use the resolved feature state and Service targets of that guest. A hosting cluster's gate cannot
+authorize guest writes. An HCP qualification run must exercise that split with the guest's installed bundle.
+[Operator release notes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.21/html-single/networking_operators/networking_operators)
+and [hosted cluster feature gates](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/hosted_control_planes/hcp-using-feature-gates)
 
 #### Standalone Clusters
 
-Ordinary Kubernetes installations start with the preview disabled. For a local build on Kind, make the image
+The baseline product qualification target is a standalone OpenShift cluster using the catalog bundle and
+cluster feature gate. Each advertised platform and topology needs release evidence in NE-1863. Kind is a
+development target. Ordinary Kubernetes installations start with the preview disabled. For a local build on Kind, make the image
 available to the nodes by digest and apply the standalone Kustomize overlay for the test instance. The overlay
 runs a qualification Job against a disposable provider with credentials scoped to its test zone. Before the
 operator starts the managed writer, the Job exercises the candidate image and checks the provider records for
@@ -112,18 +153,30 @@ holds the candidate back and is reported in the test instance's status.
 
 #### Single-node Deployments or MicroShift
 
-Filtering depends on the addresses discovered for a Service and is independent of node count. The preview test matrix and applicable operator distributions need confirmation before release.
+On single-node OpenShift, the same operator and operand process the same Service targets. Filtering adds
+no per-node workload. Eviction or reboot can interrupt the sole writer, so a single-node qualification run
+must cover restart with an outstanding change. No such 5.2 run is recorded.
+
+MicroShift offers optional OLM and requires users to supply catalogs. No supported 5.2 EDO bundle and
+feature-gate delivery path for MicroShift has been identified. The Kind overlay supplies no product
+qualification for MicroShift. [MicroShift Operator installation](https://docs.redhat.com/en/documentation/red_hat_build_of_microshift/4.21/html/running_applications/operators)
 
 #### OpenShift Kubernetes Engine
 
-Confirm operator availability and feature-gate behavior for this distribution as part of defining the release test matrix.
+The filter itself needs the Service API. Product delivery also requires the External DNS Operator catalog
+bundle, a resolved cluster gate and qualified operand. No OKE-specific bundle qualification is recorded.
+Product and QE own confirmation of the advertised 5.2 matrix against the passing runs.
+[Preview qualification](https://redhat.atlassian.net/browse/NE-1863)
 
 ### Implementation Details/Notes/Constraints
 
 The Service filtering work depends on completion of the ExternalDNS operand rebase targeted for OpenShift 5.2
-and publication of the rebased image for the operator to consume. The rebase must preserve non-address records
+and publication of the rebased image for the operator to consume. The pinned upstream source is
+`v0.24.0` at `c40894ac060e0920b2b49035df18005954f83a7a`, which includes the A/AAAA guard from upstream #6366.
+The downstream image must demonstrate that it preserves non-address records
 when CIDR filters are active. Record the downstream source revision, image pullspec by digest, and passing
 record-type tests on the rebase epic. [Operand rebase (NE-2830)](https://redhat.atlassian.net/browse/NE-2830)
+and [upstream record-type check](https://github.com/kubernetes-sigs/external-dns/blob/c40894ac060e0920b2b49035df18005954f83a7a/source/wrappers/targetfiltersource.go#L55-L61)
 
 Emit one `--target-net-filter=<CIDR>` or `--exclude-target-net=<CIDR>` argument per configured entry for a Service
 source. The controller should regenerate the Deployment arguments on each configuration change, including clearing a list.
@@ -156,9 +209,22 @@ writer is available, report it as paused. Other instances continue operating. Re
 qualified writer can enforce the request. Records already at the provider can remain until a subsequent successful
 reconciliation or another provider change.
 
+A writer can terminate after submitting a provider operation and before recording its result. A Pod exit,
+a timeout, and one read of the expected DNS value all leave open the possibility of a delayed commit. Preserve
+this uncertainty across controller restart. The affected instance can remain pending indefinitely if the
+provider cannot establish whether an earlier change can still commit. Advance only on provider evidence
+that covers all outstanding changes, such as terminal change IDs or a documented ordering guarantee. Then
+read back the owned records and resume scoped reconciliation. Provider-specific evidence and how the operand
+exposes it to the operator are qualification requirements for any provider advertised for this preview.
+
 ### Drawbacks
 
-Maintainers must keep two served schemas, admission, and deployment argument generation aligned across OpenShift and standalone Kubernetes.
+- Maintainers must align the two served schemas, bundle upgrades, admission, and argument generation. A webhook
+  outage can interrupt otherwise valid writes to ExternalDNS resources.
+- A valid but overly narrow CIDR can remove every desired address. Under `sync`, the next successful reconciliation
+  deletes the owned record. Readers may discover the error only after their cached answer expires.
+- Filter semantics depend on the operand revision. Each offered image and platform needs qualification.
+  A provider that cannot settle a lost acknowledgement can leave the affected writer unavailable.
 
 ## Alternatives (Not Implemented)
 
@@ -168,8 +234,9 @@ A Route normally targets its router hostname and can also carry an explicit IP t
 
 ## Open Questions
 
-- How will OLM install and update the gate-specific CRD schema on Default and TechPreviewNoUpgrade clusters?
-- Which operator catalog build will first consume the verified image from NE-2830?
+- Which schema owner and installation/update path do the API and OLM reviewers accept after the NE-3033 prototype?
+- Which release bundle, providers and topologies have evidence for both the record-type behavior and recovery
+  from an uncertain provider write? NE-2830 and NE-1863 track the build and qualification results.
 
 ## Test Plan
 
@@ -209,6 +276,13 @@ provider. An existing owned record can remain during the pause and another insta
 the compatible configuration and verify automatic recovery, publication of allowed targets, and reconciliation of
 the stale owned record. Cover replacement Pods, an operator restart, and an incompatible operand image override.
 
+Terminate the operand after a controlled provider has accepted a write but before replying. Restart the operator.
+Run once with a delayed commit and once with a rejected write. Withhold the final outcome and verify the requested
+generation remains unknown, the last applied generation does not advance, and another instance still reconciles.
+Release the terminal result, check TXT ownership and authoritative records, then verify recovery and cleanup.
+Repeat the schema installation, gate-transition, catalog upgrade and restore cases in Schema delivery and
+stored resources, including an unrelated edit and an intentional clear of a previously populated CR.
+
 ## Graduation Criteria
 
 ### Dev Preview -> Tech Preview
@@ -219,7 +293,12 @@ Document prerequisites, unsupported configurations, and all-targets-filtered beh
 
 ### Tech Preview -> GA
 
-Review test results, upgrade and operand compatibility, user feedback, diagnostics, and product documentation with Network Edge, QE and release owners before proposing promotion to Default.
+Proposed for Product and QE review: require all mandatory cases to pass with zero skips on each advertised
+platform and topology, including upgrade, lost provider acknowledgement, CNAME preservation and record ownership.
+Run the suite daily for seven consecutive days with no incorrect publication or cross-owner deletion.
+Obtain one documented customer or field-team validation of the headless Service reachability use case,
+including the addresses discovered before filtering. Network Edge and QE review the results and outstanding
+defects with Product before requesting promotion to Default.
 
 ### Removing a deprecated feature
 
@@ -227,9 +306,16 @@ Consider removal of the preview gate separately after promotion and after suppor
 
 ## Upgrade / Downgrade Strategy
 
-Existing resources omit the new fields. Test an existing resource before and after a catalog upgrade, and test preserving
-configured lists across served API versions. Before enabling the preview, define the supported catalog and operand upgrade order
-and how to diagnose a downgrade to a version unable to honor the filters.
+Existing operator-managed CRs without filters continue to emit neither flag. A deployment that already supplied
+an include filter to an older operand by another means can start publishing hostname targets, including CNAMEs,
+when it upgrades to the guarded image. Inventory those deployments, compare desired names and TXT ownership in
+a test zone before rollout, and check authoritative answers afterwards. The proposed API rejects filters on
+Routes and emits no filter flags for Route writers.
+
+Install the compatible CRD and qualified bundle before enabling filtered writes. Retain a compatible schema and
+writer when recovering a filtered CR. Block an incompatible rollback while populated filters remain. If the
+administrator intends to remove the restriction, clear it explicitly using a compatible version, verify the
+applied generation and check the resulting DNS records before proceeding.
 
 ## Version Skew Strategy
 
@@ -251,13 +337,43 @@ always requires bundle qualification, including during feature-gate read failure
 Validation is local to each ExternalDNS request and examines the two lists. The operator must distinguish invalid input,
 unavailable feature state, and an incompatible operand. An unavailable admission webhook can prevent updates to ExternalDNS resources.
 
-Report the requested and last fully applied generations, the reason a change is pending, and whether the affected
-writer is still active. A verified writer with stricter filters can keep operating while the requested generation
-is pending. Apply the same checks across restarts and Pod replacement. Report cleanup of authoritative records
-separately from enforcement of new writes. Resolvers can still serve cached answers after provider cleanup.
+Both served versions already expose `status.conditions` and `status.observedGeneration`. The latter records
+controller observation. The following status additions are proposed for API review. On a CR that uses or
+explicitly clears filters, each condition's `observedGeneration` identifies the request it assesses. A
+condition for an older generation leaves the current request pending. The optional
+`status.lastAppliedFilterGeneration` advances only when a writer enforces the requested configuration,
+including a verified explicit clear. Leave it unset until the first such generation.
+
+| Condition | Status and reason | Operator observation |
+| --- | --- | --- |
+| `TargetFiltersApplied` | True / `AsExpected` or `FiltersCleared` | A verified writer enforces this generation and older conflicting writes are settled. |
+| `TargetFiltersApplied` | False / `HandoverPending` | The operator is switching writers or awaiting a known operation. |
+| `TargetFiltersApplied` | False / `WritesPaused` or `FeatureGateDisabled` | All writes for this CR have stopped at the provider boundary. The message explains the missing qualification or the confirmed disabled gate. |
+| `TargetFiltersApplied` | Unknown / `ProviderWriteUnknown` | An earlier conflicting operation might still commit. |
+| `TargetFiltersApplied` | Unknown / `FeatureGateUnknown` | The gate read failed and enforcement of this generation cannot be established. A verified safe writer may continue. |
+| `TargetFilterRecordsReconciled` | Unknown / `ReconciliationPending` or `ProviderWriteUnknown` | The outcome for the owned records has yet to be confirmed. |
+| `TargetFilterRecordsReconciled` | True / `ProviderConfirmed` | Successful scoped reconciliation and provider readback confirm the desired owned records for this generation. |
+
+On each transition, identify the writer as active, stopping, or stopped in the condition message. Emit an
+event and a structured log with CR name/UID, requested and applied generations, gate state, writer state,
+effective image digest, and reason. Include the provider change ID when available. Exclude credentials.
+Expose an aggregate count of instances by bounded condition/reason through the existing operator metrics
+ServiceMonitor. Support can use a sustained `ProviderWriteUnknown` count as a warning and identify the
+affected instance from its condition. Review the alert interval with QE against observed provider latency.
 
 ## Support Procedures
 
-Check the source type, selected Service types, and the addresses discovered for the Service. Inspect the stored ExternalDNS
-resource, the managed Deployment arguments, and its operand image. Compare the surviving targets with provider records and DNS answers.
-For a headless Service, verify that the expected address is available to the source before investigating CIDR matching.
+1. Run `oc get externaldns <name> -o yaml`. Compare `metadata.generation` with both condition generations
+   and the last applied generation. Inspect events with `oc describe externaldns <name>`.
+2. Check the selected Service types, Service ingress or headless endpoint addresses seen by this operand, and
+   include/exclude lists. A secondary-network address must actually appear in the discovered targets. Apply
+   exclusion last when determining whether the suspect address survives.
+3. Inspect the managed Deployment args and running image digest. Compare the digest and platform with the
+   qualified bundle. Check operator events/logs and operand logs for the same instance and transition.
+4. Check the DNS name, record type, zone and TXT owner at the provider. Compare provider audit/change state
+   and the authoritative answer with the recursive answer and TTL. If the last address was intentionally
+   filtered and the change has succeeded, disappearance of the owned record is expected.
+5. For a suspected incorrect deletion, capture those observations before changing filters. Network Edge
+   triages operator, admission and operand behavior. If a write is unresolved, involve the DNS provider
+   owner with its change ID and timestamps. Recover through a qualified writer after the outstanding change
+   has a known outcome. Correct a mistaken CIDR and confirm both conditions for the new generation.
