@@ -125,8 +125,17 @@ DNS resolvers can continue serving a cached answer until its TTL expires.
 ### Risks and Mitigations
 
 An operand that skips malformed include values can broaden DNS publication. Validate before reconciliation.
-A controller starting an unfiltered operand after losing access to the gate would have a similar effect.
-Surface the problem and avoid rolling out the unfiltered configuration when filters were requested.
+
+Adding or tightening filters can leave an existing writer publishing addresses the accepted configuration excludes.
+The operator may keep that writer running only while its verified image and effective filters allow publication
+solely within the accepted restriction, including for addresses the Service source discovers later. A temporary
+failure to read the feature gate leaves a verified writer running under its existing filters while the operator retries.
+
+When the current writer is too permissive or the operator cannot verify it against a newly accepted restriction,
+the operator must stop that writer from making further DNS updates as it hands over to a compatible writer.
+If a compatible writer is unavailable, pause all DNS updates from that ExternalDNS instance. Existing records stay
+at the provider until a writer reconciles them or the provider records are otherwise changed. Other ExternalDNS
+instances continue operating. Resume automatically once the requested filters can be enforced.
 
 ### Drawbacks
 
@@ -156,6 +165,14 @@ TXT owner ID in the same managed zone, within the first instance's scope. Verify
 the filters. Exclude the last desired address for the first name and record type, then poll provider state or
 authoritative DNS until the owned record disappears. Verify the other owner's record still has its original targets.
 Exercise both A and AAAA records and record the operand image digest with the result.
+
+Start with an operand enforcing the requested filters. Interrupt feature-gate reads and verify that it can still
+publish an allowed Service address. Then tighten the filters with no compatible replacement available. Exercise
+both a known broader writer and a writer whose filters cannot be verified. Verify the instance reports the pause,
+a newly discovered excluded address never reaches the provider, an existing owned record remains during the pause,
+and another instance can still publish. Restore the compatible configuration and verify automatic recovery,
+publication of allowed targets, and reconciliation of the stale owned record. Exercise the same restriction across
+replacement Pods, an operator restart, and an incompatible operand image override.
 
 ## Graduation Criteria
 
@@ -191,6 +208,11 @@ that compatibility is open for review.
 
 Validation is local to each ExternalDNS request and examines the two lists. The operator must distinguish invalid input,
 unavailable feature state, and an incompatible operand. An unavailable admission webhook can prevent updates to ExternalDNS resources.
+
+Report in the affected ExternalDNS resource's status which requested generation is fully applied, the reason an update
+is pending, and whether the writer is still updating DNS. A verified writer with stricter filters can keep operating
+while the requested generation is pending. Report a pause once the writer has stopped and indicate that provider
+cleanup is pending. Apply the same checks before starting a replacement Pod under an outstanding restriction.
 
 ## Support Procedures
 
