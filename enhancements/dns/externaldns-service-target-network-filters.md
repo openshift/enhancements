@@ -54,8 +54,10 @@ Route target filtering, secondary-network address discovery, and a general-purpo
 On OpenShift, the administrator uses an operator and operand that provide the preview on a cluster with
 `ExternalDNSTargetNetFilter` enabled in `TechPreviewNoUpgrade`. On standalone Kubernetes, a developer opts in
 with one documented `kubectl apply -k` command. The development overlay installs the preview schema, enables the
-corresponding admission and reconciliation behavior, and selects the qualified operand by default. A developer can
-also exercise a local operand build against a disposable DNS provider. On OpenShift the cluster feature gate controls access.
+corresponding admission and reconciliation behavior, and selects the release-qualified operand by default.
+A Kind developer can also select a locally built operand by immutable digest in the overlay. Once that build
+passes qualification against the disposable DNS provider, the operator deploys it with the Service filters.
+On OpenShift the cluster feature gate controls access.
 
 The following fragment would publish targets within `192.0.2.0/24` except for addresses in its upper half.
 
@@ -96,7 +98,17 @@ The inputs are the Service targets visible to the operator-managed operand. Veri
 
 #### Standalone Clusters
 
-Exercise schema visibility, admission, and reconciliation on an OpenShift preview cluster and through the standalone Kubernetes overlay. Ordinary Kubernetes installations start with the feature disabled.
+Ordinary Kubernetes installations start with the preview disabled. For a local build on Kind, make the image
+available to the nodes by digest and apply the standalone Kustomize overlay for the test instance. The overlay
+runs a qualification Job against a disposable provider with credentials scoped to its test zone. Before the
+operator starts the managed writer, the Job exercises the candidate image and checks the provider records for
+A and AAAA filtering, non-address record preservation, and cleanup of owned records.
+
+Only in this explicitly enabled standalone installation may the operator use a successful result from the
+overlay's qualification Job. The result must match the candidate digest, node platform, and the test instance's
+provider and zone. The operator pins that digest in the operand Deployment and uses the scoped test credentials.
+A changed digest, platform, or provider scope requires a matching qualification run. An absent or failed result
+holds the candidate back and is reported in the test instance's status.
 
 #### Single-node Deployments or MicroShift
 
@@ -178,6 +190,12 @@ the operand digest selected by the bundle, the platform tested, and the passing 
 mirror and a different image selected through `RELATED_IMAGE_EXTERNAL_DNS`. Verify that the mirror can publish
 filtered records and that the unqualified replacement makes no provider writes for the filtered instance.
 
+On Kind, qualify a local digest through the overlay, apply a Service filter, and verify the operator-managed
+Deployment uses the pinned digest and expected arguments. Check the allowed and excluded targets at the test
+provider. Repeat with a failed Job, a changed digest, and a different provider scope. In each case verify the
+operator withholds the unqualified replacement. Verify the OpenShift installation ignores a standalone Job
+result for the same image, including when the cluster feature gate cannot be read.
+
 Start with an operand enforcing the requested filters. Interrupt feature-gate reads and verify that it can still
 publish an allowed Service address. Use a controlled provider to hold an old writer's request for an address the
 next generation excludes. Tighten the filter and verify admission succeeds while the request is outstanding.
@@ -220,11 +238,13 @@ in the catalog and the standalone overlay, preview CI must demonstrate that the 
 AAAA records and preserves non-address records. The bundle's release metadata identifies the tested operand
 by digest and platform. For a multi-architecture image, record how the image index maps to the tested platform manifest.
 
-Before passing filter arguments or allowing an operand to write for a filtered instance, the operator must verify
-the effective image against that release-owned identity. Changing `RELATED_IMAGE_EXTERNAL_DNS` must not change
-the expected identity used for this check. The same qualified content can be pulled from a mirror.
+On OpenShift, before passing filter arguments or allowing an operand to write for a filtered instance, the
+operator must verify the effective image against that release-owned identity. Changing `RELATED_IMAGE_EXTERNAL_DNS`
+must not change the expected identity used for this check. The same qualified content can be pulled from a mirror.
 A different production operand, including a hotfix, requires a newly tested bundle, which can reuse the operator
 binary. Until qualification succeeds, apply the per-instance handover or pause behavior in Risks and Mitigations.
+The standalone Job result authorizes only the opted-in standalone test instance. An OpenShift installation
+always requires bundle qualification, including during feature-gate read failures.
 
 ## Operational Aspects of API Extensions
 
