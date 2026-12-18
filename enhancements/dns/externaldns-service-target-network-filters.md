@@ -9,7 +9,7 @@ approvers:
 api-approvers:
   - "@JoelSpeed" # Requested for API review. Assignment is pending.
 creation-date: 2026-12-15
-last-updated: 2026-12-15
+last-updated: 2026-12-18
 status: provisional
 tracking-link:
   - https://redhat.atlassian.net/browse/NE-1860
@@ -117,6 +117,11 @@ source. The controller should regenerate the Deployment arguments on each config
 The operand filters A and AAAA endpoints. If every target is removed, it omits that endpoint from its desired records.
 Non-address endpoints, including a Service whose target is a hostname, must pass through the filter.
 
+The operator uses the `sync` policy and TXT registry. If no desired address remains for a DNS name and record type,
+the operand deletes the existing record it owns on successful provider reconciliation. A and AAAA records are
+reconciled independently. Records owned by another ExternalDNS instance retain their targets.
+DNS resolvers can continue serving a cached answer until its TTL expires.
+
 ### Risks and Mitigations
 
 An operand that skips malformed include values can broaden DNS publication. Validate before reconciliation.
@@ -136,22 +141,29 @@ A Route normally targets its router hostname and can also carry an explicit IP t
 ## Open Questions
 
 - How will the OLM bundle deliver the gate-specific schema, and how will the operator verify that the selected operand has the A/AAAA-only filtering behavior?
-- Which operator catalog build will first consume the verified image from NE-2830? What happens to existing provider records when a previously published endpoint loses all its targets?
+- Which operator catalog build will first consume the verified image from NE-2830?
 
 ## Test Plan
 
 Test both served versions with valid IPv4 and IPv6 ranges, a mixed list containing a malformed entry, and empty lists.
 On an OpenShiftRoute source, test each misplaced filter separately and together, checking the full field paths on create and update.
 Exercise include-only, exclude-only, overlapping ranges, and changing or clearing the lists on an existing Deployment.
-On Kind and OpenShift, use a Service with known targets and observe the DNS answers. Cover a headless Service and an
-endpoint that loses all its targets. Verify that a Service with a hostname target and a Route with a CNAME continue to publish correctly.
+On Kind and OpenShift, use a Service with known targets and observe the DNS answers. Cover a headless Service.
+Verify that a Service with a hostname target and a Route with a CNAME continue to publish correctly.
+
+Against the published NE-2830 image, publish a Service address record and establish a second record with a different
+TXT owner ID in the same managed zone, within the first instance's scope. Verify both records exist before changing
+the filters. Exclude the last desired address for the first name and record type, then poll provider state or
+authoritative DNS until the owned record disappears. Verify the other owner's record still has its original targets.
+Exercise both A and AAAA records and record the operand image digest with the result.
 
 ## Graduation Criteria
 
 ### Dev Preview -> Tech Preview
 
 Complete API review. Verify Default and preview admission, the development overlay, and the full operator-to-operand path
-against the selected operand build. Document prerequisites, unsupported configurations, and all-targets-filtered behavior.
+against the selected operand build, including deletion of the owned record and preservation of the other owner's record.
+Document prerequisites, unsupported configurations, and all-targets-filtered behavior.
 
 ### Tech Preview -> GA
 
