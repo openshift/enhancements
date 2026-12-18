@@ -148,6 +148,14 @@ Please note that in case of [Single Node OpenShift](https://github.com/openshift
 * If the operator or operand requires >= 3 replicas and should be running on worker nodes
   * Set soft pod anti-affinity on the hostname so that pods prefer to land on separate nodes (will be violated on two node clusters)
   * Use maxSurge for deployments if possible since the spreading rules are soft
+* Operators or operands that run more than one replica should define a [PodDisruptionBudget](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/#pod-disruption-budgets) selecting their pods, so that voluntary disruptions such as node drains during upgrades do not take down all replicas at once
+* Long-running containers should define health check probes
+  * A [livenessProbe](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/#liveness-probe), so that the kubelet restarts a container that stops making progress. The component owner may decide a liveness probe is not needed based on the role of the container; such decisions should be documented, for example in a Jira.
+  * A [readinessProbe](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/#readiness-probe) on containers that serve traffic on ports other than metrics, so that traffic is only sent to replicas that are ready to serve it
+  * A [startupProbe](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/#startup-probe) on containers that are slow to start, instead of setting a large `initialDelaySeconds` on the liveness and readiness probes
+  * Init containers, sidecar containers, and run-to-completion pods (such as installer and pruner pods) are exempt
+
+These conventions are checked in CI by the HA policy monitortest in openshift/origin; see the [HA Policy Management](enhancements/ha-policy-management/ha-policy-management.md) enhancement.
 
 In the future, when we include the descheduler into OpenShift by default, it will periodically rebalance the cluster to ensure spreading for operand or operator is honored. At that time we will remove hard anti-affinity constraints, and recommend components move to a surge model during upgrades.
 
