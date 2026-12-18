@@ -127,16 +127,22 @@ DNS resolvers can continue serving a cached answer until its TTL expires.
 
 An operand that skips malformed include values can broaden DNS publication. Validate before reconciliation.
 
-Adding or tightening filters can leave an existing writer publishing addresses the accepted configuration excludes.
-The operator may keep that writer running only while its verified image and effective filters allow publication
-solely within the accepted restriction, including for addresses the Service source discovers later. A temporary
-failure to read the feature gate leaves a verified writer running under its existing filters while the operator retries.
+Admission saves a valid request to add or tighten filters. The operator applies it asynchronously. During handover,
+the old writer can still publish a newly excluded address, and a provider request already in flight can still
+take effect. Treat the requested generation as pending during this interval, including when status still describes
+an earlier generation.
 
-When the current writer is too permissive or the operator cannot verify it against a newly accepted restriction,
-the operator must stop that writer from making further DNS updates as it hands over to a compatible writer.
-If a compatible writer is unavailable, pause all DNS updates from that ExternalDNS instance. Existing records stay
-at the provider until a writer reconciles them or the provider records are otherwise changed. Other ExternalDNS
-instances continue operating. Resume automatically once the requested filters can be enforced.
+On reconciliation, keep the existing writer only if its verified image and effective filters respect the new
+restriction, including for addresses discovered later. A temporary feature-gate read failure leaves such a writer
+running while the operator retries. Otherwise stop the old writer from submitting changes, even if a compatible
+replacement is already available. Keep the generation pending until any earlier requests that could publish
+excluded addresses have settled or can no longer take effect. If their outcome is unknown, report that reason.
+
+Report the generation as applied when that boundary has been reached and a verified writer is enforcing the
+requested filters. If the boundary has been reached and the instance has stopped all writes because no compatible
+writer is available, report it as paused. Other instances continue operating. Resume automatically once a
+qualified writer can enforce the request. Records already at the provider can remain until a subsequent successful
+reconciliation or another provider change.
 
 ### Drawbacks
 
@@ -173,12 +179,17 @@ mirror and a different image selected through `RELATED_IMAGE_EXTERNAL_DNS`. Veri
 filtered records and that the unqualified replacement makes no provider writes for the filtered instance.
 
 Start with an operand enforcing the requested filters. Interrupt feature-gate reads and verify that it can still
-publish an allowed Service address. Then tighten the filters with no compatible replacement available. Exercise
-both a known broader writer and a writer whose filters cannot be verified. Verify the instance reports the pause,
-a newly discovered excluded address never reaches the provider, an existing owned record remains during the pause,
-and another instance can still publish. Restore the compatible configuration and verify automatic recovery,
-publication of allowed targets, and reconciliation of the stale owned record. Exercise the same restriction across
-replacement Pods, an operator restart, and an incompatible operand image override.
+publish an allowed Service address. Use a controlled provider to hold an old writer's request for an address the
+next generation excludes. Tighten the filter and verify admission succeeds while the request is outstanding.
+Verify that status identifies the new generation as pending while the old request can still take effect. Let the
+request complete. With a qualified replacement, verify the new generation becomes applied only when the verified
+writer is enforcing it and the old writer and its outstanding requests can no longer publish an excluded address.
+
+Repeat with no compatible replacement, covering both a known broader writer and one whose filters cannot be
+verified. Once the instance reports paused, introduce a newly excluded address and verify it never reaches the
+provider. An existing owned record can remain during the pause and another instance can still publish. Restore
+the compatible configuration and verify automatic recovery, publication of allowed targets, and reconciliation of
+the stale owned record. Cover replacement Pods, an operator restart, and an incompatible operand image override.
 
 ## Graduation Criteria
 
@@ -220,10 +231,10 @@ binary. Until qualification succeeds, apply the per-instance handover or pause b
 Validation is local to each ExternalDNS request and examines the two lists. The operator must distinguish invalid input,
 unavailable feature state, and an incompatible operand. An unavailable admission webhook can prevent updates to ExternalDNS resources.
 
-Report in the affected ExternalDNS resource's status which requested generation is fully applied, the reason an update
-is pending, and whether the writer is still updating DNS. A verified writer with stricter filters can keep operating
-while the requested generation is pending. Report a pause once the writer has stopped and indicate that provider
-cleanup is pending. Apply the same checks before starting a replacement Pod under an outstanding restriction.
+Report the requested and last fully applied generations, the reason a change is pending, and whether the affected
+writer is still active. A verified writer with stricter filters can keep operating while the requested generation
+is pending. Apply the same checks across restarts and Pod replacement. Report cleanup of authoritative records
+separately from enforcement of new writes. Resolvers can still serve cached answers after provider cleanup.
 
 ## Support Procedures
 
