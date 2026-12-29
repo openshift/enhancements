@@ -2,11 +2,11 @@
 title: microshift-cluster-to-cluster-connectivity
 authors:
   - '@pmtk'
+  - '@agullon'
 reviewers:
   - '@pacevedom'
   - "@eslutsky"
   - "@copejon"
-  - '@agullon'
   - '@vthapar, Networking Expert'
 approvers:
   - "@jerpeter1"
@@ -16,7 +16,9 @@ creation-date: 2026-03-30
 last-updated: 2026-12-29
 tracking-link:
   - https://redhat.atlassian.net/browse/OCPSTRAT-2898
-see-also: []
+  - https://redhat.atlassian.net/browse/OCPSTRAT-3857
+see-also:
+  - https://redhat.atlassian.net/browse/OCPSTRAT-4075
 replaces: []
 superseded-by: []
 ---
@@ -36,6 +38,13 @@ discovery. It targets edge deployments where multiple
 MicroShift clusters on the same network segment (or
 reachable via routable next-hops) need direct workload
 communication.
+
+For General Availability (GA), this enhancement adds
+the `microshift c2cc status` CLI, hardens the
+`c2cc-probe` workload security posture, integrates
+C2CC probe readiness into `microshift healthcheck`
+(greenboot), and defines API stability and Tech
+Preview (TP) to GA graduation criteria.
 
 ## Motivation
 
@@ -68,6 +77,13 @@ directly through the MicroShift config file.
   remote cluster can enforce access control based on
   originating pod identity.
 
+* As a MicroShift administrator, I want to run
+  `microshift c2cc status` (in human-readable table or
+  machine-readable JSON/YAML format) so that I can
+  inspect configured peers, end-to-end reachability,
+  probe latency, and errors directly from the host
+  without crafting custom `oc` queries.
+
 ### Goals
 
 1. Pod-to-Pod, Pod-to-Service (ClusterIP via DNS),
@@ -82,10 +98,15 @@ directly through the MicroShift config file.
 5. Cross-cluster DNS service discovery with configurable
    domain names.
 6. Per-remote-cluster health and latency reporting via
-   the `RemoteCluster` status CR.
+   the `RemoteCluster` status CR and the
+   `microshift c2cc status` CLI.
 7. Controller resilience to OVN-K restarts, DB wipes,
    MicroShift service restarts, host reboots,
    and firewall reloads.
+8. Operational and security readiness for GA:
+   least-privilege probe workload, greenboot healthcheck
+   coverage for local C2CC components, and seamless
+   in-place upgrade from Tech Preview.
 
 ### Non-Goals
 
@@ -106,6 +127,10 @@ directly through the MicroShift config file.
    user-supplied CoreDNS Corefiles (C2CC DNS blocks are
    injected only into MicroShift's managed Corefile
    template).
+7. Metrics collection / Prometheus exporter — tracked
+   separately under
+   [OCPSTRAT-4075](https://redhat.atlassian.net/browse/OCPSTRAT-4075)
+   and out of scope for C2CC GA.
 
 ## Proposal
 
@@ -135,6 +160,12 @@ C2CC adds the following components:
    through the full C2CC data path and updates
    `RemoteCluster.status` with per-target health,
    rolling-window latency statistics, and probe errors.
+
+5. **Status CLI (`microshift c2cc status`)** *(GA)* —
+   A host-level read-only CLI subcommand correlating
+   active C2CC configuration, `RemoteCluster` CR status,
+   and local `c2cc-probe` Deployment readiness in table,
+   JSON, or YAML output.
 
 ### Workflow Description
 
@@ -244,7 +275,9 @@ MicroShift clusters.
 
 8. The user verifies connectivity:
    ```bash
-   oc get remoteclusters -o yaml
+   sudo microshift c2cc status
+   # or via Kubernetes API:
+   oc get remoteclusters
    ```
 
 #### Config Removal
@@ -279,7 +312,7 @@ in Upgrade / Downgrade Strategy.
 ### API Extensions
 
 One cluster-scoped CRD: **`RemoteCluster`**
-(`remoteclusters.microshift.io/v1alpha1`), managed by
+(`remoteclusters.microshift.io`), managed by
 the C2CC controller (`spec`) and updated by the
 `c2cc-probe` pod (`/status`). One CR is created per
 configured remote cluster, named
@@ -303,6 +336,27 @@ webhooks or finalizers.
     `stddev` over a rolling window of 20 samples).
   - `errors[]`: aggregated probe error strings.
 
+**Printer Columns (GA):** Add `additionalPrinterColumns`
+to the `RemoteCluster` CRD so `oc get remoteclusters`
+displays `STATE` (`.status.state`) and `LAST PROBE`
+(`.status.lastProbeTime`) alongside `NAME` and `AGE`.
+The healthy/total target count (`TARGETS`) is computed
+client-side and shown only by `microshift c2cc status`,
+since printer columns cannot aggregate list fields.
+
+**API Version Graduation (GA):** In Tech Preview
+(4.22, 5.0, 5.1), `RemoteCluster` shipped as
+`microshift.io/v1alpha1`. For GA, promote
+`RemoteCluster` to `microshift.io/v1` as the storage
+version while continuing to serve
+`microshift.io/v1alpha1` with an identical schema
+(`conversion.strategy: None`), preserving seamless
+in-place upgrades from Tech Preview without requiring
+a conversion webhook. Removing `v1alpha1` is out of
+scope for GA; a future release would first require
+migrating stored objects to `v1` and pruning `v1alpha1`
+from the CRD's `status.storedVersions`.
+
 **RBAC**: The `RemoteCluster` CR contains cluster
 topology information (remote probe IPs and health
 status). Write access to `/status` and read access to
@@ -313,6 +367,269 @@ intentionally restricted to cluster administrators (not
 `system:authenticated`), minimizing topology exposure
 by default. Cluster administrators who need broader
 read access may bind a custom ClusterRole.
+
+### CLI Design: `microshift c2cc status` (GA)
+
+Add a `microshift c2cc` parent command with a read-only
+`status` subcommand (`pkg/cmd/c2cc.go`), while keeping
+the existing hidden top-level `microshift c2cc-probe`
+command (`pkg/cmd/c2cc_probe.go`) untouched so running
+probe pods continue working across upgrades and
+rollbacks.
+
+#### Flags
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `-o, --output` | string | `""` (table) | Output format: `json` or `yaml`. Suppresses `klog` output so stdout remains machine-parseable. |
+| `--kubeconfig` | string | `""` | Optional kubeconfig override. Precedence: `--kubeconfig` > `$KUBECONFIG` > MicroShift admin kubeconfig (`/var/lib/microshift/resources/kubeadmin/kubeconfig`). |
+
+#### Privilege & Data Correlation
+
+Running as `root` (the default host-admin path, matching
+`microshift show-config` and `microshift certs status`)
+reads three read-only sources:
+1. **Active config** (`config.ActiveConfig()`):
+   enabled/disabled state, per-remote `nextHop[]`,
+   `domain`, `clusterNetwork[]`, `serviceNetwork[]`,
+   `probeInterval`, and `routing` table IDs.
+2. **`RemoteCluster` CRs**: `state`, `lastProbeTime`,
+   `lastSuccessfulProbe`, `targetResults[]`, and
+   `errors[]`.
+3. **Probe Deployment** (`apps/v1`
+   `openshift-c2cc/c2cc-probe`): `readyReplicas /
+   replicas`, catching the case where C2CC is configured
+   but the local probe pod is not running. If the
+   Deployment does not exist, the table footer shows
+   `Probe deployment: not found` and structured output
+   omits `probeDeployment`.
+
+If invoked non-root with an explicit `--kubeconfig` (or
+`$KUBECONFIG`), the output matches the `root` view,
+because MicroShift config files are world-readable by
+default (`0644`); only the admin kubeconfig requires
+root. The kubeconfig must grant read access to
+`RemoteCluster` CRs (restricted to cluster
+administrators, see RBAC) and to the
+`openshift-c2cc/c2cc-probe` Deployment; a denied
+request exits `1` with `APIRequestFailed`. If an
+administrator has
+restricted `/etc/microshift` permissions, the command
+degrades to `RemoteCluster` CR + Deployment data
+without local config correlation. Note that `sudo`
+does not preserve the caller's `$KUBECONFIG` by default,
+so `sudo microshift c2cc status` uses the MicroShift
+admin kubeconfig unless `--kubeconfig` is passed. The
+kubeconfig must target the local MicroShift cluster:
+the command correlates the local config with API data
+and does not support querying other clusters.
+
+#### Table Columns
+
+Columns in display order (one row per remote cluster;
+`-` marks a value that is unavailable):
+
+- `NAME`: `RemoteCluster` CR name
+  (`c2cc-<sanitized-primary-nexthop>`); for a peer
+  without a CR, the name the controller would assign.
+- `DOMAIN`: remote `domain` from the local config (`-`
+  when unset or when the config is unreadable).
+- `NEXT HOP`: remote `nextHop[]` from the local config,
+  comma-separated (IPv4 first); `-` when the config is
+  unreadable.
+- `STATE`: `RemoteCluster.status.state`; an empty status
+  (CR created but not yet probed) is shown as
+  `NeverProbed`, and a configured peer without a
+  `RemoteCluster` CR is shown as `NotFound` (CLI-only
+  value).
+- `TARGETS`: healthy / total probe targets of the remote
+  cluster (one target per remote `serviceNetwork` CIDR:
+  `1/1` single-stack, `x/2` dual-stack). The total is the
+  number of `targetResults`; before the first probe it
+  falls back to `RemoteCluster.spec.probeTargets`, then
+  the number of configured `serviceNetwork` CIDRs, and
+  `-` when none is known.
+- `LAST PROBE`: time since `RemoteCluster.status.lastProbeTime`
+  (e.g., `3s ago`); `-` if never probed. Structured
+  output carries the absolute timestamps
+  (`lastProbeTime`, `lastSuccessfulProbe`).
+- `LATENCY (AVG / LAST)`: from the healthy target with
+  the highest average latency, suffixed with its IP
+  family (`v4` / `v6`) so the source is unambiguous
+  (per-target latency is available in `-o yaml` /
+  `-o json`; see Open Question 3).
+- `ERRORS`: `RemoteCluster.status.errors` (`-` when
+  empty), shown even while `STATE` is still `Healthy`
+  (1–2 consecutive failures below the unhealthy
+  threshold).
+- `RemoteCluster` CRs without a matching configured peer
+  (e.g., a peer removed from config, pending controller
+  cleanup) are listed after configured peers, sorted by
+  name, with config-derived columns shown as `-`.
+
+#### Output Examples
+
+##### 1. Enabled — Default Table (as `root`)
+
+```text
+$ sudo microshift c2cc status
+NAME                DOMAIN            NEXT HOP                    STATE      TARGETS  LAST PROBE  LATENCY (AVG / LAST)  ERRORS
+c2cc-192-168-1-20   cluster-b.remote  192.168.1.20                Healthy    1/1      3s ago      1.58ms / 1.22ms (v4)  -
+c2cc-192-168-1-30   cluster-c.remote  192.168.1.30, 2001:db8::30  Unhealthy  1/2      5s ago      1.92ms / 1.85ms (v4)  [fd02::b]:8080: i/o timeout
+
+Probe deployment: 1/1 ready | Interval: 10s | Route tables: 200/201
+```
+
+##### 2. Enabled — YAML / JSON Output
+
+Structured output is a versioned document, following the
+`microshift certs status` pattern
+(`microshift.openshift.io/v1alpha1`); `-o json` mirrors
+the same schema:
+
+```text
+$ sudo microshift c2cc status -o yaml
+```
+```yaml
+apiVersion: microshift.openshift.io/v1alpha1
+kind: RemoteClusterStatusList
+generatedAt: "2026-12-22T10:00:00Z"
+enabled: true
+probeDeployment:
+  ready: true
+  readyReplicas: 1
+  replicas: 1
+probeInterval: 10s
+routing:
+  routeTableID: 200
+  serviceRouteTableID: 201
+remoteClusters:
+  - name: c2cc-192-168-1-20
+    domain: cluster-b.remote
+    nextHop:
+      - 192.168.1.20
+    clusterNetwork:
+      - 10.45.0.0/16
+    serviceNetwork:
+      - 10.46.0.0/16
+    state: Healthy
+    lastProbeTime: "2026-12-22T10:00:00Z"
+    lastSuccessfulProbe: "2026-12-22T10:00:00Z"
+    targetResults:
+      - target: 10.46.0.11:8080
+        state: Healthy
+        latency:
+          avg: 1.579596ms
+          min: 959.724µs
+          max: 3.621629ms
+          last: 1.21661ms
+          stddev: 512.887µs
+```
+
+Structured output copies `RemoteCluster` values
+verbatim (no rounding); only the table view rounds
+latencies for readability. Keys are emitted in
+alphabetical order by the Kubernetes serializer (as in
+`microshift certs status`); the example groups them for
+readability.
+
+##### 3. Disabled State
+
+```text
+$ sudo microshift c2cc status
+C2CC is disabled (no remoteClusters configured).
+```
+
+```text
+$ sudo microshift c2cc status -o yaml
+apiVersion: microshift.openshift.io/v1alpha1
+kind: RemoteClusterStatusList
+generatedAt: "2026-12-22T10:00:00Z"
+enabled: false
+remoteClusters: []
+```
+
+The disabled state is derived from the local config
+alone; no API request is made, so it also works while
+MicroShift is stopped.
+
+##### 4. Missing `RemoteCluster` CR
+
+When a peer is configured in `clusterToCluster.remoteClusters`
+but its `RemoteCluster` CR has not yet been created (or
+was deleted), the row is still rendered from active config:
+
+```text
+$ sudo microshift c2cc status
+NAME                DOMAIN            NEXT HOP      STATE     TARGETS  LAST PROBE  LATENCY (AVG / LAST)  ERRORS
+c2cc-192-168-1-20   cluster-b.remote  192.168.1.20  NotFound  0/1      -           -                     RemoteCluster CR not found
+
+Probe deployment: 1/1 ready | Interval: 10s | Route tables: 200/201
+```
+
+##### 5. Non-Root with `--kubeconfig`, Restricted Config Permissions
+
+With default permissions, non-root output matches
+example 1. Only when `/etc/microshift` has been made
+unreadable does the command degrade to `RemoteCluster`
+CR + probe Deployment data (config-only fields show
+`-`):
+
+```text
+$ microshift c2cc status --kubeconfig ~/.kube/config
+NAME                DOMAIN  NEXT HOP  STATE      TARGETS  LAST PROBE  LATENCY (AVG / LAST)  ERRORS
+c2cc-192-168-1-20   -       -         Healthy    1/1      3s ago      1.58ms / 1.22ms (v4)  -
+c2cc-192-168-1-30   -       -         Unhealthy  1/2      5s ago      1.92ms / 1.85ms (v4)  [fd02::b]:8080: i/o timeout
+
+Probe deployment: 1/1 ready | Interval: 10s | Local config unavailable (run with sudo for full config details)
+```
+
+With `-o json` / `-o yaml`, config-derived fields
+(`domain`, `nextHop`, `clusterNetwork`, `serviceNetwork`)
+and `routing` are omitted, a `warnings` array explains
+why, and `enabled` is `true` when any `RemoteCluster` CR
+or the `c2cc-probe` Deployment exists.
+
+##### 6. Non-Root Without `--kubeconfig` or `$KUBECONFIG` (exits `1`)
+
+```text
+$ microshift c2cc status
+Error: cannot read kubeconfig "/var/lib/microshift/resources/kubeadmin/kubeconfig": permission denied (run with sudo or pass --kubeconfig)
+```
+
+#### Exit Codes
+
+- `0`: status retrieved successfully (including when C2CC
+  is disabled or a remote peer is `Unhealthy` — safe for
+  `-o json | jq` automation, consistent with
+  `microshift certs status` and `oc get`).
+- `1`: invocation, configuration, or Kubernetes API
+  error (e.g., invalid `-o` value, apiserver
+  unreachable). With `-o json` / `-o yaml`, the error is
+  written to stderr as a structured `Error` document, as
+  in `microshift certs status`. `Error.code` is one of
+  `InvalidArguments`, `InvalidConfiguration`,
+  `KubeconfigUnavailable`, `APIRequestFailed`,
+  `InternalError`. API requests time out after 10s.
+
+#### Backport Compatibility (`release-4.22` via `5.1` / `5.0`)
+
+Per PM guidance on `OCPSTRAT-3857`, `microshift c2cc
+status` will be backported to `release-4.22` (targeting
+delivery ahead of `5.2` GA) via `release-5.1` and
+`release-5.0` if cherry-picks are clean, or directly to
+`release-4.22` otherwise. Because `release-4.22` ships
+C2CC TP on `v1alpha1` and does not include 5.1+ CLI
+packages such as `pkg/cmd/certs*.go`, the
+implementation will be self-contained and target
+`v1alpha1`. It cherry-picks cleanly to `release-5.1`;
+`release-5.0` and `release-4.22` lack the 5.1 command
+entry-point routing in `cmd/microshift/main.go`, so
+their backports add that routing for `c2cc` (a small
+manual adaptation) so structured errors and `klog`
+suppression behave as on `main`.
+Switching the CLI client to `microshift.io/v1` is
+isolated to a 5.2-only follow-up commit.
 
 ### Topology Considerations
 
@@ -364,10 +681,11 @@ for expected deployments (under 10 remote clusters).
 The periodic reconcile interval (2s) is independent
 of N.
 
-C2CC will be tested with up to 3 interconnected
-clusters. Resource consumption is not expected to be
-the limiting factor; operational complexity of managing
-N×(N-1) config entries is the more likely constraint.
+C2CC is tested and supported with up to 3 interconnected
+clusters (see Open Question 2). Resource consumption is
+not expected to be the limiting factor; operational
+complexity of managing N×(N-1) config entries is the
+more likely constraint.
 
 #### OpenShift Kubernetes Engine
 
@@ -565,6 +883,35 @@ namespace (probe Deployment and Service), the probe
 ClusterRole and ClusterRoleBinding, and the
 `RemoteCluster` CRD (removing all `RemoteCluster` CRs).
 
+*GA Security Hardening:* Because `c2cc-probe` exposes an
+unauthenticated HTTP endpoint (`:8080`) reachable across
+all peer clusters, GA adds explicit `ReadTimeout`,
+`WriteTimeout`, and `IdleTimeout` to the probe HTTP
+server alongside the existing `ReadHeaderTimeout: 10s`.
+In Tech Preview, `c2cc-probe` also requested
+`openshift.io/required-scc: privileged` solely for the
+read-only `/usr/bin/microshift` `hostPath` mount without
+an explicit container `securityContext`; whether to
+downgrade the SCC / harden `securityContext` for GA
+(given `hostmount-anyuid` has no `seccompProfiles`,
+PodSecurity `baseline` forbids `hostPath`, and SELinux
+enforcing behavior when executing a host binary) is
+tracked as **Open Question 4** for Product Security
+review.
+
+**`microshift healthcheck` / Greenboot Integration
+(GA)**: Register `openshift-c2cc` (`Deployments:
+["c2cc-probe"]`) in
+`pkg/healthcheck/microshift_core_workloads.go`
+(`fillOptionalWorkloadsIfApplicable`) whenever
+`cfg.C2CC.IsEnabled()`, mirroring the existing Multus
+check.
+- **Invariant:** `microshift healthcheck` checks *only*
+  local `c2cc-probe` Deployment readiness — never remote
+  peer `RemoteCluster.status.state`. A remote peer
+  rebooting or upgrading must never cause greenboot to
+  fail or roll back the local host.
+
 **NetworkPolicy for inbound cross-cluster traffic**:
 C2CC does not create any NetworkPolicy resources.
 Allowing or restricting ingress from remote cluster
@@ -611,6 +958,8 @@ nodes. Documentation covers Libreswan configuration with
 shunt policies (`failureshunt=drop`,
 `negotiationshunt=drop`) and nftables
 `meta ipsec missing` rules to prevent plaintext traffic.
+GA requires Product Security sign-off on this threat
+model and the `c2cc-probe` hardening changes.
 
 **IPSec MTU overhead**: C2CC itself does not adjust MTU
 settings — pod MTU is determined by the OVN-Kubernetes
@@ -637,10 +986,10 @@ typically indicates a systemic problem rather than a
 peer-specific one, and a rollback would likely fail
 for the same reason. Instead, the controller logs the
 subsystem failure (`journalctl -u microshift`) and
-retries on the next
-reconciliation cycle (every 2s or upon incoming event);
-end-to-end impact surfaces as `Unhealthy` in
-`RemoteCluster.status`.
+retries on the next reconciliation cycle (every 2s or
+upon incoming event); end-to-end impact surfaces as
+`Unhealthy` in `RemoteCluster.status` and
+`microshift c2cc status`.
 
 ### Drawbacks
 
@@ -665,11 +1014,49 @@ end-to-end impact surfaces as `Unhealthy` in
 
 ## Open Questions
 
-1. ~~**Remote cluster count limits**: What is the~~
-   ~~practical upper bound? Should we limit that? Up~~
-   ~~to how many interconnected clusters should we test?~~
-
-   Settled on 3 interconnected VMs.
+1. **API versions for GA — two distinct APIs:**
+   - **Kubernetes CRD (`RemoteCluster`, `microshift.io/*`,
+     persisted in etcd):** Confirm promotion to
+     `microshift.io/v1` as storage version while still
+     serving `v1alpha1` with an identical schema
+     (`conversion.strategy: None`), as proposed in API
+     Extensions, so `4.22`/`5.0`/`5.1` → `5.2` upgrades
+     remain seamless.
+   - **CLI structured output (`RemoteClusterStatusList` /
+     `Error`, `microshift.openshift.io/*`, never persisted
+     in etcd):** Confirm whether it should start at
+     `microshift.openshift.io/v1alpha1` (matching
+     `microshift certs status`) or ship directly at
+     `microshift.openshift.io/v1`. Whichever version is
+     chosen should be used consistently across `5.2` and
+     the `5.1`/`5.0`/`4.22` backports so user scripts
+     checking `apiVersion` do not break across a
+     `5.1` → `5.2` upgrade.
+2. **GA graduation gates & scale statement:** Confirm
+   Tech Preview adopter validation satisfies the adopter
+   gate and GA supported scale remains **up to 3
+   interconnected clusters**.
+3. **`microshift c2cc status` table granularity:** Keep
+   one row per remote cluster (latency from the slowest
+   healthy target, tagged `v4` / `v6`), or render one row
+   per probe target so dual-stack peers show per-family
+   state and latency directly in the table?
+4. **`c2cc-probe` SCC & `securityContext` hardening
+   (Product Security):** Was `c2cc-probe`'s `privileged`
+   SCC (required only for the read-only `/usr/bin/microshift`
+   `hostPath` mount) already reviewed/accepted by Product
+   Security during Tech Preview, or does GA require
+   replacing it with a custom minimal read-only `hostPath`
+   SCC + hardened container `securityContext` (noting
+   that `hostmount-anyuid` disallows `seccompProfile`,
+   PodSecurity `baseline` forbids `hostPath`, and
+   SELinux enforcing must be validated)?
+5. **`microshift-cleanup-data.sh` C2CC route/rule
+   cleanup:** Should `microshift-cleanup-data.sh`
+   (`--all` / `--ovn`) automatically flush C2CC policy
+   routing tables (`200`/`201`) and `ip rule`s, or is
+   keeping the documented manual `ip route`/`ip rule`
+   cleanup caveat sufficient for GA?
 
 ## Test Plan
 
@@ -684,6 +1071,26 @@ cleanup. All cross-cluster service access is via DNS
 exercise the service routing path (table 201); headless
 Services (`clusterIP: None`) resolve directly to pod IPs,
 exercising the pod routing path (table 200).
+
+**CLI (`microshift c2cc status`) *(GA)***: Unit and
+Robot Framework E2E tests covering default table output,
+`-o json` and `-o yaml` schema validation (without klog
+noise on stdout), disabled-C2CC output, healthy,
+unhealthy, and `NeverProbed` peer states (including
+dual-stack partial failure), missing `RemoteCluster` CR
+handling, non-root degradation, the table footer
+summary line, structured `Error` documents on stderr
+for `-o json` / `-o yaml` failures, and exit codes.
+
+**Security & Healthcheck *(GA)***: Verify `c2cc-probe`
+HTTP server timeouts (`ReadTimeout`/`WriteTimeout`/
+`IdleTimeout`), verify `oc get remoteclusters` printer
+columns, and verify `microshift healthcheck` checks
+`openshift-c2cc/c2cc-probe` readiness while still
+passing when a remote peer is unreachable. If SCC /
+`securityContext` hardening is selected in Open Question
+4, also verify `c2cc-probe` runs under the hardened
+SCC/`securityContext` on SELinux-enforcing RHEL.
 
 **NetworkPolicy**: Verify that NetworkPolicies on the
 remote cluster can enforce access control based on
@@ -724,8 +1131,12 @@ directly from Cluster A's host to a pod on Cluster B
 IPSec credentials and cannot establish a security
 association with the remote node).
 
-**Upgrade**: Verify C2CC connectivity survives a
-MicroShift upgrade on one or both clusters.
+**Upgrade (including TP → GA)**: Verify C2CC
+connectivity, configuration, and `RemoteCluster` CRs
+survive in-place upgrades from TP releases (4.22 / 5.0 /
+5.1) to 5.2 GA on one or all clusters (including
+`v1alpha1` → `v1` coexistence with
+`conversion.strategy: None`).
 
 **Cross-version / Cross-OS**: Validate connectivity
 between hosts running different RHEL versions (e.g.,
@@ -734,7 +1145,7 @@ RHEL 9 and RHEL 10) and different MicroShift versions
 
 ## Graduation Criteria
 
-### Dev Preview -> Tech Preview
+### Dev Preview -> Tech Preview *(Completed)*
 
 - Documentation
 - Core functionality works end-to-end for 2 clusters
@@ -750,13 +1161,28 @@ RHEL 9 and RHEL 10) and different MicroShift versions
 
 ### Tech Preview -> GA
 
-- Scale testing with target upper bound of remote
-  clusters (resource consumption profiled and
-  documented)
-- Customer validation from at least one Tech Preview
-  adopter
-- Complete troubleshooting and operational
-  documentation
+- `microshift c2cc status` CLI implemented with unit
+  and E2E coverage (table, JSON, YAML) and backported
+  per agreed release targets
+- `c2cc-probe` hardened to the least-privileged SCC
+  compatible with SELinux enforcing (validated on RHEL)
+  and Product Security review signed off (threat model +
+  probe workload)
+- `openshift-c2cc/c2cc-probe` integrated into
+  `microshift healthcheck` (greenboot) without gating
+  on remote peer reachability
+- `RemoteCluster` promoted to `microshift.io/v1` (serving
+  `v1alpha1`, `conversion.strategy: None`) with
+  `additionalPrinterColumns`; in-place TP→GA upgrade
+  validated in CI
+- Performance and scale profiling completed for up to
+  3 clusters (including IPSec overhead, tracked in
+  `PERFSCALE-6138` / `PERFSCALE-6162`)
+- Tech Preview adopter validation confirmed
+- GA product documentation and support matrix published
+  (`OSDOCS-23319`), removing Tech Preview banners and
+  clearly stating supported configurations vs
+  user-managed prerequisites (firewall, IPSec)
 
 ### Removing a deprecated feature
 
@@ -766,7 +1192,18 @@ No features to be deprecated
 
 Upgrade: C2CC is disabled by default and only activates
 when the user configures `clusterToCluster.remoteClusters`
-in the MicroShift config.
+in the MicroShift config. Upgrading from Tech Preview
+(4.22 / 5.0 / 5.1) to 5.2 GA preserves existing
+`clusterToCluster` config without breaking changes;
+existing `RemoteCluster` CRs continue to be reconciled
+in-place. Once `microshift.io/v1` becomes the storage
+version, the CRD's `status.storedVersions` includes
+`v1`; rolling back to a Tech Preview release (whose CRD
+manifest only defines `v1alpha1`) therefore relies on
+restoring the MicroShift data backup taken before the
+upgrade (automatic on ostree/bootc systems via
+greenboot; manual on RPM systems), which must be
+covered by the TP → GA upgrade/rollback tests.
 
 Downgrades are not supported on MicroShift, only
 rollbacks. If a user rolls back to a version without
@@ -864,10 +1301,14 @@ event), and its `/status` subresource is updated by
 - CoreDNS failure: IP connectivity works (probes
   continue to pass because targets use direct ClusterIPs)
   while cross-cluster DNS lookups fail.
+- Probe Deployment down: `microshift healthcheck` flags
+  `openshift-c2cc/c2cc-probe` unready and
+  `microshift c2cc status` reports `0/1 ready`.
 
 ## Support Procedures
 
-**Detecting issues**: `oc get remoteclusters -o yaml` and
+**Detecting issues**: `sudo microshift c2cc status`,
+`oc get remoteclusters`, and
 `journalctl -u microshift --grep c2cc`. Status is only
 updated by `c2cc-probe`: if `lastProbeTime` is older
 than a few `probeInterval` periods, the reported state
