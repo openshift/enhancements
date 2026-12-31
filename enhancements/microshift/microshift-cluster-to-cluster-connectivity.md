@@ -457,7 +457,7 @@ Columns in display order (one row per remote cluster;
   the highest average latency, suffixed with its IP
   family (`v4` / `v6`) so the source is unambiguous
   (per-target latency is available in `-o yaml` /
-  `-o json`; see Open Question 3).
+  `-o json`; see Open Question 2).
 - `ERRORS`: `RemoteCluster.status.errors` (`-` when
   empty), shown even while `STATE` is still `Healthy`
   (1–2 consecutive failures below the unhealthy
@@ -682,7 +682,7 @@ The periodic reconcile interval (2s) is independent
 of N.
 
 C2CC is tested and supported with up to 3 interconnected
-clusters (see Open Question 2). Resource consumption is
+clusters. Resource consumption is
 not expected to be the limiting factor; operational
 complexity of managing N×(N-1) config entries is the
 more likely constraint.
@@ -896,7 +896,7 @@ downgrade the SCC / harden `securityContext` for GA
 (given `hostmount-anyuid` has no `seccompProfiles`,
 PodSecurity `baseline` forbids `hostPath`, and SELinux
 enforcing behavior when executing a host binary) is
-tracked as **Open Question 4** for Product Security
+tracked as **Open Question 3** for Product Security
 review.
 
 **`microshift healthcheck` / Greenboot Integration
@@ -1016,32 +1016,28 @@ upon incoming event); end-to-end impact surfaces as
 
 1. **API versions for GA — two distinct APIs:**
    - **Kubernetes CRD (`RemoteCluster`, `microshift.io/*`,
-     persisted in etcd):** Confirm promotion to
-     `microshift.io/v1` as storage version while still
-     serving `v1alpha1` with an identical schema
-     (`conversion.strategy: None`), as proposed in API
-     Extensions, so `4.22`/`5.0`/`5.1` → `5.2` upgrades
-     remain seamless.
+     persisted in etcd):** Should `RemoteCluster` be
+     promoted to `microshift.io/v1` as the storage version
+     (while still serving `v1alpha1` with an identical
+     schema and `conversion.strategy: None` for seamless
+     `4.22`/`5.0`/`5.1` → `5.2` upgrades, as proposed in
+     API Extensions), or should it remain
+     `microshift.io/v1alpha1`?
    - **CLI structured output (`RemoteClusterStatusList` /
      `Error`, `microshift.openshift.io/*`, never persisted
-     in etcd):** Confirm whether it should start at
-     `microshift.openshift.io/v1alpha1` (matching
-     `microshift certs status`) or ship directly at
-     `microshift.openshift.io/v1`. Whichever version is
-     chosen should be used consistently across `5.2` and
-     the `5.1`/`5.0`/`4.22` backports so user scripts
-     checking `apiVersion` do not break across a
-     `5.1` → `5.2` upgrade.
-2. **GA graduation gates & scale statement:** Confirm
-   Tech Preview adopter validation satisfies the adopter
-   gate and GA supported scale remains **up to 3
-   interconnected clusters**.
-3. **`microshift c2cc status` table granularity:** Keep
+     in etcd):** Should `microshift c2cc status -o yaml|json`
+     ship at `microshift.openshift.io/v1alpha1` (matching
+     `microshift certs status`) or directly at
+     `microshift.openshift.io/v1`? (Whichever version is
+     chosen will be used consistently across `5.2` and the
+     `5.1`/`5.0`/`4.22` backports so scripts checking
+     `apiVersion` do not break on `5.1` → `5.2` upgrades.)
+2. **`microshift c2cc status` table granularity:** Keep
    one row per remote cluster (latency from the slowest
    healthy target, tagged `v4` / `v6`), or render one row
    per probe target so dual-stack peers show per-family
    state and latency directly in the table?
-4. **`c2cc-probe` SCC & `securityContext` hardening
+3. **`c2cc-probe` SCC & `securityContext` hardening
    (Product Security):** Was `c2cc-probe`'s `privileged`
    SCC (required only for the read-only `/usr/bin/microshift`
    `hostPath` mount) already reviewed/accepted by Product
@@ -1051,7 +1047,7 @@ upon incoming event); end-to-end impact surfaces as
    that `hostmount-anyuid` disallows `seccompProfile`,
    PodSecurity `baseline` forbids `hostPath`, and
    SELinux enforcing must be validated)?
-5. **`microshift-cleanup-data.sh` C2CC route/rule
+4. **`microshift-cleanup-data.sh` C2CC route/rule
    cleanup:** Should `microshift-cleanup-data.sh`
    (`--all` / `--ovn`) automatically flush C2CC policy
    routing tables (`200`/`201`) and `ip rule`s, or is
@@ -1089,7 +1085,7 @@ columns, and verify `microshift healthcheck` checks
 `openshift-c2cc/c2cc-probe` readiness while still
 passing when a remote peer is unreachable. If SCC /
 `securityContext` hardening is selected in Open Question
-4, also verify `c2cc-probe` runs under the hardened
+3, also verify `c2cc-probe` runs under the hardened
 SCC/`securityContext` on SELinux-enforcing RHEL.
 
 **NetworkPolicy**: Verify that NetworkPolicies on the
